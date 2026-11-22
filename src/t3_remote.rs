@@ -704,6 +704,11 @@ fn read_threads(
             .ok_or_else(|| anyhow::anyhow!("invalid T3 thread identity"))?;
         ensure!(seen.insert(id.to_owned()), "duplicate T3 peer thread");
         let full_id = format!("{}{id}", source.key);
+        if item["settled"] == true {
+            cache.remove(&full_id);
+            snapshot.settled_threads.insert(full_id);
+            continue;
+        }
         let stamp = serde_json::to_string(&json!([
             item["updatedAt"],
             item["latestRunId"],
@@ -715,7 +720,11 @@ fn read_threads(
             if let Some(cached) = cache.get(&full_id).filter(|cached| cached.stamp == stamp) {
                 cached.thread.clone()
             } else {
-                let thread = read_thread(source, environment, id, client)?;
+                let Some(thread) = read_thread(source, environment, id, client)? else {
+                    cache.remove(&full_id);
+                    snapshot.settled_threads.insert(full_id);
+                    continue;
+                };
                 cache.insert(
                     full_id,
                     CachedThread {
@@ -753,7 +762,7 @@ fn read_thread(
     environment: &str,
     id: &str,
     client: &mut Client,
-) -> Result<Thread> {
+) -> Result<Option<Thread>> {
     let mut after = None;
     let mut items = Vec::new();
     let (detail, runs) = loop {
@@ -767,6 +776,9 @@ fn read_thread(
             page["thread"]["threadId"] == id,
             "T3 thread identity changed"
         );
+        if page["thread"]["settled"] == true {
+            return Ok(None);
+        }
         let detail = page["thread"].clone();
         let runs = page["recentRuns"]
             .as_array()
@@ -793,7 +805,7 @@ fn read_thread(
         );
         after = Some(next);
     };
-    project_thread(source, environment, id, &detail, &runs, &items)
+    project_thread(source, environment, id, &detail, &runs, &items).map(Some)
 }
 
 fn project_thread(
@@ -1277,7 +1289,9 @@ mod tests {
                 json!({"structuredContent":{"thread":detail(),"recentRuns":[],"items":[next_item],"nextPosition":1,"hasMore":false}}),
             ),
         ]);
-        let thread = read_thread(&source, "expected", "thread", &mut client(url)).unwrap();
+        let thread = read_thread(&source, "expected", "thread", &mut client(url))
+            .unwrap()
+            .unwrap();
         assert_eq!(thread.session.status, Status::Inactive);
         assert_eq!(thread.session.last_updated, "2026-11-06T10:01:00+00:00");
         assert_eq!(thread.session.terminal.as_ref().unwrap().owner_pid, None);
@@ -1349,6 +1363,47 @@ mod tests {
             Some("/remote/project")
         );
         assert!(snapshot.threads[0].id.ends_with(id));
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn peer_settlement_evicts_cached_threads_and_reopening_reads_fresh_detail() {
+        let (_directory, source) = fixture();
+        let mut replies = Vec::new();
+        for (listed_settled, detail_settled) in [
+            (false, Some(false)),
+            (true, None),
+            (false, Some(true)),
+            (false, Some(false)),
+        ] {
+            replies.push(reply(
+                replies.len() as u64 + 1,
+                json!({"structuredContent":{"projects":[],"nextCursor":null}}),
+            ));
+            replies.push(reply(
+                replies.len() as u64 + 1,
+                json!({"structuredContent":{"threads":[{"threadId":"thread","updatedAt":AT,"status":"completed","settled":listed_settled}],"nextCursor":null}}),
+            ));
+            if let Some(settled) = detail_settled {
+                let mut metadata = detail();
+                metadata["settled"] = json!(settled);
+                replies.push(reply(
+                    replies.len() as u64 + 1,
+                    json!({"structuredContent":{"thread":metadata,"recentRuns":[],"items":[],"hasMore":false}}),
+                ));
+            }
+        }
+        let (url, worker) = server(replies);
+        let mut client = client(url);
+        let mut cache = HashMap::new();
+        let mut state = crate::state::HookState::default();
+        let id = format!("{}thread", source.key);
+        for visible in [true, false, false, true] {
+            let snapshot = read_threads(&source, "remote", &mut client, &mut cache).unwrap();
+            super::super::apply_snapshots(&mut state, &[snapshot]);
+            assert_eq!(state.sessions.contains_key(&id), visible);
+            assert_eq!(cache.contains_key(&id), visible);
+        }
         worker.join().unwrap();
     }
 

@@ -82,6 +82,9 @@ writes to its database.
    or interruption. Allow up to five seconds for the open session list to refresh.
 3. On macOS, click the row to return to that exact thread in the matching T3 app.
 
+Settling a thread in T3 Code removes it from BroGlow. Reopening it makes it
+eligible to appear again. This applies to local and linked machines.
+
 Titles and projects come from T3 itself; a thread's worktree takes precedence over
 its project directory. Archived or deleted threads/projects and hidden subagents or
 side chats do not affect the lamp. Pending background work keeps a parent working;

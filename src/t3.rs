@@ -29,6 +29,8 @@ pub struct Tracking {
     pub source: String,
     pub activity: String,
     pub dismissed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    settled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offline_at: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -144,6 +146,7 @@ struct Snapshot {
     source: String,
     online: bool,
     threads: Vec<Thread>,
+    settled_threads: HashSet<String>,
     provider_sessions: Vec<ProviderSession>,
 }
 
@@ -317,6 +320,14 @@ fn read_snapshot(connection: &Connection, source: &Source) -> anyhow::Result<Sna
         provider_sessions: native_sessions(connection)?,
         ..Default::default()
     };
+    let mut settled = connection.prepare(&format!(
+        "SELECT thread_id FROM {PREFIX}threads WHERE json_extract(payload_json, '$.settledOverride') = 'settled'"
+    ))?;
+    for id in settled.query_map([], |row| row.get::<_, String>(0))? {
+        snapshot
+            .settled_threads
+            .insert(format!("{}{}", source.key, id?));
+    }
     // Imported history carries native references before any T3 work exists.
     let silent = silent_run("r");
     let sql = format!(
@@ -325,6 +336,7 @@ fn read_snapshot(connection: &Connection, source: &Source) -> anyhow::Result<Sna
          FROM {PREFIX}threads t
          JOIN projection_projects p ON p.project_id = t.project_id
          WHERE t.archived_at IS NULL AND t.deleted_at IS NULL
+           AND json_extract(t.payload_json, '$.settledOverride') IS NOT 'settled'
            AND p.archived_at IS NULL AND p.deleted_at IS NULL
            AND COALESCE(json_extract(t.payload_json, '$.lineage.relationshipToParent'), '') != 'subagent'
            AND COALESCE(json_extract(t.payload_json, '$.lineage.sideChat'), 0) != 1
@@ -880,6 +892,13 @@ fn apply_snapshots(state: &mut HookState, snapshots: &[Snapshot]) -> bool {
             .and_then(|tracking| tracking.offline_at.clone());
         for (id, tracking) in &mut state.t3_threads {
             if tracking.source == snapshot.source && !ids.contains(id.as_str()) {
+                if snapshot.settled_threads.contains(id) {
+                    if state.sessions.remove(id).is_some() {
+                        tracking.settled = true;
+                        changed = true;
+                    }
+                    continue;
+                }
                 if !snapshot.online && tracking.offline_at != offline_at {
                     tracking.offline_at.clone_from(&offline_at);
                     changed = true;
@@ -895,12 +914,30 @@ fn apply_snapshots(state: &mut HookState, snapshots: &[Snapshot]) -> bool {
                 }
             }
         }
+        if state
+            .question_expiry
+            .as_ref()
+            .and_then(|event| event.session_id.as_ref())
+            .is_some_and(|id| snapshot.settled_threads.contains(id))
+        {
+            state.question_expiry = None;
+            changed = true;
+        }
+        if state
+            .capacity_alert
+            .as_ref()
+            .is_some_and(|event| snapshot.settled_threads.contains(&event.session_id))
+        {
+            state.capacity_alert = None;
+            changed = true;
+        }
         for thread in &snapshot.threads {
             let previous = state.t3_threads.get(&thread.id);
             let new_activity = previous.is_none_or(|tracking| tracking.activity != thread.activity);
             let dismissed = previous.is_some_and(|tracking| tracking.dismissed) && !new_activity;
-            let should_show =
-                !dismissed && (new_activity || state.sessions.contains_key(&thread.id));
+            let was_settled = previous.is_some_and(|tracking| tracking.settled);
+            let should_show = !dismissed
+                && (new_activity || was_settled || state.sessions.contains_key(&thread.id));
             let already_tracked = previous.is_some();
             let new_skip = thread.question_expiry.as_ref().is_some_and(|event| {
                 already_tracked
@@ -911,6 +948,7 @@ fn apply_snapshots(state: &mut HookState, snapshots: &[Snapshot]) -> bool {
                 source: snapshot.source.clone(),
                 activity: thread.activity.clone(),
                 dismissed,
+                settled: false,
                 offline_at: None,
                 provider_sessions: Vec::new(),
                 question_skipped_id: thread
@@ -1819,7 +1857,7 @@ mod tests {
         connection
             .execute(
                 "UPDATE orchestration_v2_projection_threads SET payload_json = ?1",
-                [json!({"historyOrigin":"v1_import","settledOverride":"settled"}).to_string()],
+                [json!({"historyOrigin":"v1_import","settledOverride":"active"}).to_string()],
             )
             .unwrap();
         connection.execute(
@@ -1837,6 +1875,58 @@ mod tests {
             .is_empty());
         add_run(&connection, "continued", 1, "running", json!({}));
         assert_eq!(status(&connection, &source), Status::Active);
+    }
+
+    #[test]
+    fn settlement_removes_local_session_and_keeps_provider_deduplication() {
+        let (_directory, source, connection) = fixture();
+        add_run(&connection, "run", 1, "completed", json!({}));
+        connection.execute(
+            "INSERT INTO orchestration_v2_projection_provider_threads VALUES ('provider', 'thread', ?1)",
+            [json!({"firstRunOrdinal":1,"nativeThreadRef":{"driver":"codex","nativeId":"native","strength":"strong"}}).to_string()],
+        ).unwrap();
+        let initial = read_snapshot(&connection, &source).unwrap();
+        let id = &initial.threads[0].id;
+        let mut native = initial.threads[0].session.clone();
+        native.harness = Some("codex".into());
+        let mut state = HookState::default();
+        apply_snapshots(&mut state, std::slice::from_ref(&initial));
+        assert_eq!(state.sessions[id].status, Status::Inactive);
+        state.sessions.insert("native".into(), native);
+        state.question_expiry = Some(QuestionExpiry {
+            id: format!("{id}:question"),
+            session_id: Some(id.clone()),
+            occurred_at: AT.into(),
+        });
+        state.capacity_alert = Some(CapacityAlert {
+            id: format!("{id}:run"),
+            session_id: id.clone(),
+            occurred_at: AT.into(),
+        });
+
+        connection.execute(
+            "UPDATE orchestration_v2_projection_threads SET payload_json = json_set(payload_json, '$.settledOverride', 'settled')",
+            [],
+        ).unwrap();
+        let settled = read_snapshot(&connection, &source).unwrap();
+        assert!(settled.threads.is_empty());
+        assert!(apply_snapshots(&mut state, std::slice::from_ref(&settled)));
+        assert!(state.question_expiry.is_none());
+        assert!(state.capacity_alert.is_none());
+        let mut display = state.clone();
+        hide_provider_sessions(&mut display);
+        assert!(display.sessions.is_empty());
+        assert!(!apply_snapshots(&mut state, std::slice::from_ref(&settled)));
+
+        let mut restored: HookState = serde_json::from_value(json!(state)).unwrap();
+        apply_snapshots(&mut restored, std::slice::from_ref(&initial));
+        assert_eq!(restored.sessions[id].status, Status::Inactive);
+
+        dismiss(&mut restored, id);
+        restored.sessions.remove(id);
+        apply_snapshots(&mut restored, &[settled]);
+        apply_snapshots(&mut restored, std::slice::from_ref(&initial));
+        assert!(!restored.sessions.contains_key(id));
     }
 
     #[test]
@@ -2289,6 +2379,12 @@ mod tests {
         source = Source::new(target);
         let connection = Connection::open(source.data().join("statev2.sqlite")).unwrap();
         add_run(&connection, "run", 1, "running", json!({}));
+        connection
+            .execute(
+                "UPDATE orchestration_v2_projection_runs SET requested_at = ?1",
+                [Utc::now().to_rfc3339()],
+            )
+            .unwrap();
         std::fs::write(
             source.data().join("server-runtime.json"),
             json!({"version":1,"pid":std::process::id(),"serverVersion":"0.1.7-yandex.2"})
@@ -2344,6 +2440,27 @@ mod tests {
             Status::NeedsHelp,
             "bad runtime data preserves last good state"
         );
+        std::fs::write(
+            source.data().join("server-runtime.json"),
+            json!({"version":1,"pid":std::process::id()}).to_string(),
+        )
+        .unwrap();
+        for (settled_override, expected) in [("settled", None), ("active", Some(Status::NeedsHelp))]
+        {
+            connection.execute(
+                "UPDATE orchestration_v2_projection_threads SET payload_json = json_set(payload_json, '$.settledOverride', ?1)",
+                [settled_override],
+            ).unwrap();
+            allow_refresh();
+            poll_sources();
+            assert_eq!(
+                raw()
+                    .sessions
+                    .get(&id)
+                    .map(|session| session.status.clone()),
+                expected
+            );
+        }
         std::fs::remove_file(source.data().join("server-runtime.json")).unwrap();
         allow_refresh();
         poll_sources();
