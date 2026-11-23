@@ -31,6 +31,11 @@ pub struct Tracking {
     pub dismissed: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     settled: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    snoozed: bool,
+    /// Keep this cutoff after unarchiving until a new user message arrives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    archived_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offline_at: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -147,6 +152,8 @@ struct Snapshot {
     online: bool,
     threads: Vec<Thread>,
     settled_threads: HashSet<String>,
+    archived_threads: HashMap<String, String>,
+    deleted_threads: HashSet<String>,
     provider_sessions: Vec<ProviderSession>,
 }
 
@@ -158,6 +165,7 @@ struct Thread {
     question_expiry: Option<QuestionExpiry>,
     capacity_alert: Option<CapacityAlert>,
     latest_user_at: Option<String>,
+    snoozed_until: Option<DateTime<Utc>>,
 }
 
 #[derive(Default)]
@@ -320,19 +328,39 @@ fn read_snapshot(connection: &Connection, source: &Source) -> anyhow::Result<Sna
         provider_sessions: native_sessions(connection)?,
         ..Default::default()
     };
-    let mut settled = connection.prepare(&format!(
-        "SELECT thread_id FROM {PREFIX}threads WHERE json_extract(payload_json, '$.settledOverride') = 'settled'"
+    let mut hidden = connection.prepare(&format!(
+        "SELECT thread_id, archived_at, deleted_at IS NOT NULL FROM {PREFIX}threads
+         WHERE archived_at IS NOT NULL OR deleted_at IS NOT NULL
+            OR json_extract(payload_json, '$.settledOverride') = 'settled'"
     ))?;
-    for id in settled.query_map([], |row| row.get::<_, String>(0))? {
-        snapshot
-            .settled_threads
-            .insert(format!("{}{}", source.key, id?));
+    for row in hidden.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Option<String>>(1)?,
+            row.get::<_, bool>(2)?,
+        ))
+    })? {
+        let (id, archived_at, deleted) = row?;
+        let id = format!("{}{id}", source.key);
+        if deleted {
+            snapshot.deleted_threads.insert(id);
+        } else if let Some(at) = archived_at {
+            snapshot.archived_threads.insert(id, at);
+        } else {
+            snapshot.settled_threads.insert(id);
+        }
     }
     // Imported history carries native references before any T3 work exists.
     let silent = silent_run("r");
     let sql = format!(
         "SELECT t.thread_id, t.title, t.created_at, p.workspace_root,
-                json_extract(t.payload_json, '$.worktreePath')
+                json_extract(t.payload_json, '$.worktreePath'),
+                json_extract(t.payload_json, '$.snoozedUntil'),
+                json_extract(t.payload_json, '$.snoozedAt'),
+                CASE WHEN json_extract(t.payload_json, '$.snoozedUntil') IS NOT NULL
+                     THEN EXISTS (SELECT 1 FROM json_each(t.payload_json, '$.guestShare.messages') guest
+                                  WHERE json_extract(guest.value, '$.status') = 'pending')
+                     ELSE 0 END
          FROM {PREFIX}threads t
          JOIN projection_projects p ON p.project_id = t.project_id
          WHERE t.archived_at IS NULL AND t.deleted_at IS NULL
@@ -361,12 +389,29 @@ fn read_snapshot(connection: &Connection, source: &Source) -> anyhow::Result<Sna
             row.get::<_, String>(2)?,
             row.get::<_, Option<String>>(3)?,
             row.get::<_, Option<String>>(4)?,
+            row.get::<_, Option<String>>(5)?,
+            row.get::<_, Option<String>>(6)?,
+            row.get::<_, bool>(7)?,
         ))
     })?;
     for row in rows {
         anyhow::ensure!(snapshot.threads.len() < MAX_THREADS, "too many T3 threads");
-        let (thread_id, title, created_at, project, worktree) = row?;
+        let (
+            thread_id,
+            title,
+            created_at,
+            project,
+            worktree,
+            snoozed_until,
+            snoozed_at,
+            pending_guest,
+        ) = row?;
         let facts = thread_facts(connection, &thread_id)?;
+        let snoozed_until = facts.effective_snooze(
+            snoozed_until.and_then(|until| until.parse().ok()),
+            snoozed_at.as_deref(),
+            pending_guest,
+        );
         let (status, notification_type) = facts.status();
         let last_updated = facts.last_updated(&created_at);
         let terminal = Some(TerminalInfo {
@@ -385,6 +430,7 @@ fn read_snapshot(connection: &Connection, source: &Source) -> anyhow::Result<Sna
             id: format!("{}{thread_id}", source.key),
             activity: facts.activity(),
             latest_user_at: facts.latest_user_at.clone(),
+            snoozed_until,
             question_expiry: facts.skipped.as_ref().map(|(id, at)| QuestionExpiry {
                 id: format!("{}{thread_id}:{id}", source.key),
                 session_id: Some(format!("{}{thread_id}", source.key)),
@@ -634,7 +680,8 @@ fn thread_facts(connection: &Connection, thread: &str) -> anyhow::Result<Facts> 
                 "SELECT runtime_request_id, kind, status, created_at, resolved_at,
                         json_extract(payload_json, '$.responseCapability.type')
                  FROM {PREFIX}runtime_requests WHERE thread_id = ?1
-                 ORDER BY (status = 'pending') DESC, created_at DESC LIMIT 1"
+                 ORDER BY (status = 'pending') DESC,
+                          (status = 'pending' AND kind = 'user_input'), created_at DESC LIMIT 1"
             ),
             [thread],
             |row| {
@@ -733,6 +780,34 @@ fn thread_facts(connection: &Connection, thread: &str) -> anyhow::Result<Facts> 
 }
 
 impl Facts {
+    // Match T3's early-wake rules. Keep expiry on the snapshot so a cached
+    // SQLite read can wake the thread without a database write.
+    fn effective_snooze(
+        &self,
+        until: Option<DateTime<Utc>>,
+        snoozed_at: Option<&str>,
+        pending_guest: bool,
+    ) -> Option<DateTime<Utc>> {
+        let until = until?;
+        let request_wakes = self.request.as_ref().is_some_and(|request| {
+            request.status == "pending"
+                && (request.kind != "user_input" || newer_time(&request.created, snoozed_at))
+        });
+        let card_wakes = self
+            .card
+            .as_ref()
+            .is_some_and(|(_, _, created)| newer_time(created, snoozed_at));
+        let failure_wakes = self.latest.as_ref().is_some_and(|run| {
+            run.status == "failed"
+                && (snoozed_at.is_none()
+                    || run
+                        .completed
+                        .as_deref()
+                        .is_some_and(|at| newer_time(at, snoozed_at)))
+        });
+        (!pending_guest && !request_wakes && !card_wakes && !failure_wakes).then_some(until)
+    }
+
     fn capacity(&self) -> Option<&Run> {
         self.latest.as_ref().filter(|run| {
             run.status == "failed"
@@ -833,6 +908,10 @@ fn retire_unselected_sources(state: &mut HookState, selected: &[String]) -> bool
 }
 
 fn apply_snapshots(state: &mut HookState, snapshots: &[Snapshot]) -> bool {
+    apply_snapshots_at(state, snapshots, Utc::now())
+}
+
+fn apply_snapshots_at(state: &mut HookState, snapshots: &[Snapshot], now: DateTime<Utc>) -> bool {
     let mut changed = false;
     for snapshot in snapshots {
         let hidden_native_ids: HashSet<&str> = snapshot
@@ -881,6 +960,12 @@ fn apply_snapshots(state: &mut HookState, snapshots: &[Snapshot]) -> bool {
             state.t3_threads.insert(native_id, native);
             changed = true;
         }
+        for id in &snapshot.deleted_threads {
+            if state.t3_threads.remove(id).is_some() {
+                state.sessions.remove(id);
+                changed = true;
+            }
+        }
         let ids: HashSet<&str> = snapshot
             .threads
             .iter()
@@ -892,6 +977,15 @@ fn apply_snapshots(state: &mut HookState, snapshots: &[Snapshot]) -> bool {
             .and_then(|tracking| tracking.offline_at.clone());
         for (id, tracking) in &mut state.t3_threads {
             if tracking.source == snapshot.source && !ids.contains(id.as_str()) {
+                if let Some(at) = snapshot.archived_threads.get(id) {
+                    if tracking.archived_at.as_ref() != Some(at) {
+                        tracking.archived_at = Some(at.clone());
+                        tracking.settled = false;
+                        changed = true;
+                    }
+                    changed |= state.sessions.remove(id).is_some();
+                    continue;
+                }
                 if snapshot.settled_threads.contains(id) {
                     if state.sessions.remove(id).is_some() {
                         tracking.settled = true;
@@ -914,11 +1008,23 @@ fn apply_snapshots(state: &mut HookState, snapshots: &[Snapshot]) -> bool {
                 }
             }
         }
+        let snoozed_ids: HashSet<_> = snapshot
+            .threads
+            .iter()
+            .filter(|thread| thread.snoozed_until.is_some_and(|until| until > now))
+            .map(|thread| thread.id.as_str())
+            .collect();
+        let hidden = |id: &String| {
+            snapshot.settled_threads.contains(id)
+                || snapshot.archived_threads.contains_key(id)
+                || snapshot.deleted_threads.contains(id)
+                || snoozed_ids.contains(id.as_str())
+        };
         if state
             .question_expiry
             .as_ref()
             .and_then(|event| event.session_id.as_ref())
-            .is_some_and(|id| snapshot.settled_threads.contains(id))
+            .is_some_and(hidden)
         {
             state.question_expiry = None;
             changed = true;
@@ -926,7 +1032,7 @@ fn apply_snapshots(state: &mut HookState, snapshots: &[Snapshot]) -> bool {
         if state
             .capacity_alert
             .as_ref()
-            .is_some_and(|event| snapshot.settled_threads.contains(&event.session_id))
+            .is_some_and(|event| hidden(&event.session_id))
         {
             state.capacity_alert = None;
             changed = true;
@@ -934,10 +1040,27 @@ fn apply_snapshots(state: &mut HookState, snapshots: &[Snapshot]) -> bool {
         for thread in &snapshot.threads {
             let previous = state.t3_threads.get(&thread.id);
             let new_activity = previous.is_none_or(|tracking| tracking.activity != thread.activity);
-            let dismissed = previous.is_some_and(|tracking| tracking.dismissed) && !new_activity;
             let was_settled = previous.is_some_and(|tracking| tracking.settled);
-            let should_show = !dismissed
-                && (new_activity || was_settled || state.sessions.contains_key(&thread.id));
+            let was_snoozed = previous.is_some_and(|tracking| tracking.snoozed);
+            let snoozed = snoozed_ids.contains(thread.id.as_str());
+            let archive_cutoff = previous.and_then(|tracking| tracking.archived_at.as_deref());
+            let new_message = archive_cutoff.is_some_and(|at| {
+                thread
+                    .latest_user_at
+                    .as_deref()
+                    .is_some_and(|user| newer_time(user, Some(at)))
+            });
+            let archived_at = archive_cutoff.filter(|_| !new_message);
+            let dismissed = previous.is_some_and(|tracking| tracking.dismissed)
+                && !new_activity
+                && !new_message;
+            let should_show = archived_at.is_none()
+                && !dismissed
+                && (new_activity
+                    || new_message
+                    || was_settled
+                    || was_snoozed
+                    || state.sessions.contains_key(&thread.id));
             let already_tracked = previous.is_some();
             let new_skip = thread.question_expiry.as_ref().is_some_and(|event| {
                 already_tracked
@@ -949,6 +1072,8 @@ fn apply_snapshots(state: &mut HookState, snapshots: &[Snapshot]) -> bool {
                 activity: thread.activity.clone(),
                 dismissed,
                 settled: false,
+                snoozed: snoozed && archived_at.is_none() && !dismissed,
+                archived_at: archived_at.map(str::to_owned),
                 offline_at: None,
                 provider_sessions: Vec::new(),
                 question_skipped_id: thread
@@ -960,7 +1085,9 @@ fn apply_snapshots(state: &mut HookState, snapshots: &[Snapshot]) -> bool {
                 state.t3_threads.insert(thread.id.clone(), tracking);
                 changed = true;
             }
-            if should_show {
+            if snoozed {
+                changed |= state.sessions.remove(&thread.id).is_some();
+            } else if should_show {
                 let mut session = thread.session.clone();
                 let old_skipped = state
                     .sessions
@@ -980,7 +1107,8 @@ fn apply_snapshots(state: &mut HookState, snapshots: &[Snapshot]) -> bool {
                     session.question_skipped_at = old_skipped;
                 }
                 if let Some(event) = thread.question_expiry.as_ref().filter(|event| {
-                    new_skip
+                    !was_snoozed
+                        && new_skip
                         && !thread
                             .latest_user_at
                             .as_deref()
@@ -1002,7 +1130,8 @@ fn apply_snapshots(state: &mut HookState, snapshots: &[Snapshot]) -> bool {
                     changed = true;
                 }
                 if let Some(event) = thread.capacity_alert.as_ref().filter(|event| {
-                    already_tracked
+                    !was_snoozed
+                        && already_tracked
                         && new_activity
                         && state.capacity_alert.as_ref().is_none_or(|old| {
                             old.id != event.id
@@ -1927,6 +2056,186 @@ mod tests {
         apply_snapshots(&mut restored, &[settled]);
         apply_snapshots(&mut restored, std::slice::from_ref(&initial));
         assert!(!restored.sessions.contains_key(id));
+    }
+
+    #[test]
+    fn archived_thread_stays_hidden_until_a_new_user_message() {
+        let (_directory, source, connection) = fixture();
+        add_run(&connection, "run", 1, "completed", json!({}));
+        let snapshot = || read_snapshot(&connection, &source).unwrap();
+        let initial = snapshot();
+        let id = &initial.threads[0].id;
+        let mut state = HookState::default();
+        apply_snapshots(&mut state, std::slice::from_ref(&initial));
+        assert!(state.sessions.contains_key(id));
+
+        connection
+            .execute(
+                "UPDATE orchestration_v2_projection_threads SET archived_at = ?1, updated_at = ?1",
+                [LATER],
+            )
+            .unwrap();
+        let archived = snapshot();
+        apply_snapshots(&mut state, &[archived]);
+        assert!(!state.sessions.contains_key(id));
+        let mut state: HookState = serde_json::from_value(json!(state)).unwrap();
+
+        connection.execute(
+            "UPDATE orchestration_v2_projection_threads SET archived_at = NULL, title = 'Renamed'",
+            [],
+        ).unwrap();
+        for (id, author, at) in [
+            ("earlier-message", "user", AT),
+            ("background", "agent", "2026-11-06T10:02:00Z"),
+        ] {
+            connection.execute(
+                "INSERT INTO orchestration_v2_projection_messages VALUES (?1, 'thread', 'user', ?2, ?3, 'run')",
+                params![id, at, json!({"createdBy":author}).to_string()],
+            ).unwrap();
+        }
+        apply_snapshots(&mut state, &[snapshot()]);
+        assert!(!state.sessions.contains_key(id));
+
+        connection.execute(
+            "INSERT INTO orchestration_v2_projection_messages VALUES ('new-message', 'thread', 'user', ?1, ?2, 'run')",
+            params!["2026-11-06T10:03:00Z", json!({"createdBy":"user"}).to_string()],
+        ).unwrap();
+        apply_snapshots(&mut state, &[snapshot()]);
+        assert_eq!(state.sessions[id].name.as_deref(), Some("Renamed"));
+        assert!(state.t3_threads[id].archived_at.is_none());
+    }
+
+    #[test]
+    fn explicit_deletion_removes_a_recent_thread_and_its_alerts() {
+        let (_directory, source, connection) = fixture();
+        let initial = read_snapshot(&connection, &source).unwrap();
+        let id = &initial.threads[0].id;
+        let mut state = HookState::default();
+        apply_snapshots(&mut state, std::slice::from_ref(&initial));
+        apply_snapshots(
+            &mut state,
+            &[Snapshot {
+                source: source.key.clone(),
+                ..Default::default()
+            }],
+        );
+        assert_eq!(state.sessions[id].status, Status::Done);
+        state.question_expiry = Some(QuestionExpiry {
+            id: "skipped".into(),
+            session_id: Some(id.clone()),
+            occurred_at: AT.into(),
+        });
+        state.capacity_alert = Some(CapacityAlert {
+            id: "capacity".into(),
+            session_id: id.clone(),
+            occurred_at: AT.into(),
+        });
+        connection
+            .execute(
+                "UPDATE orchestration_v2_projection_threads SET deleted_at = ?1",
+                [LATER],
+            )
+            .unwrap();
+        let deleted = read_snapshot(&connection, &source).unwrap();
+        assert!(deleted.deleted_threads.contains(id));
+        apply_snapshots(&mut state, &[deleted]);
+        assert!(!state.sessions.contains_key(id));
+        assert!(!state.t3_threads.contains_key(id));
+        assert!(state.question_expiry.is_none());
+        assert!(state.capacity_alert.is_none());
+    }
+
+    #[test]
+    fn snooze_expiry_restores_current_status_from_the_same_snapshot() {
+        let (_directory, source, connection) = fixture();
+        connection.execute(
+            "INSERT INTO orchestration_v2_projection_runtime_requests VALUES ('question', 'thread', 'user_input', 'pending', ?1, NULL, '{}')",
+            [AT],
+        ).unwrap();
+        let initial = read_snapshot(&connection, &source).unwrap();
+        let id = &initial.threads[0].id;
+        let mut state = HookState::default();
+        apply_snapshots(&mut state, std::slice::from_ref(&initial));
+        assert_eq!(state.sessions[id].status, Status::NeedsHelp);
+        state.capacity_alert = Some(CapacityAlert {
+            id: "old-alert".into(),
+            session_id: id.clone(),
+            occurred_at: AT.into(),
+        });
+        connection.execute(
+            "UPDATE orchestration_v2_projection_threads SET payload_json = json_set(payload_json, '$.snoozedAt', ?1, '$.snoozedUntil', ?2)",
+            [AT, LATER],
+        ).unwrap();
+        let snoozed = read_snapshot(&connection, &source).unwrap();
+        apply_snapshots_at(
+            &mut state,
+            std::slice::from_ref(&snoozed),
+            AT.parse().unwrap(),
+        );
+        assert!(state.sessions.is_empty());
+        assert!(state.capacity_alert.is_none());
+        // Older hook binaries can drop the flag when they rewrite state.json.
+        state.t3_threads.get_mut(id).unwrap().snoozed = false;
+        apply_snapshots_at(
+            &mut state,
+            std::slice::from_ref(&snoozed),
+            AT.parse().unwrap(),
+        );
+        assert!(state.t3_threads[id].snoozed);
+        let mut restored: HookState = serde_json::from_value(json!(state)).unwrap();
+        apply_snapshots_at(&mut restored, &[snoozed], LATER.parse().unwrap());
+        assert_eq!(restored.sessions[id].status, Status::NeedsHelp);
+        assert!(restored.question_expiry.is_none());
+        assert!(restored.capacity_alert.is_none());
+    }
+
+    #[test]
+    fn local_snooze_wakes_early_for_a_new_question_failure_or_guest_message() {
+        let (_directory, source, connection) = fixture();
+        let until = "2026-11-06T11:00:00Z";
+        connection.execute(
+            "UPDATE orchestration_v2_projection_threads SET payload_json = json_set(payload_json, '$.snoozedAt', ?1, '$.snoozedUntil', ?2)",
+            [AT, until],
+        ).unwrap();
+        let snooze = || read_snapshot(&connection, &source).unwrap().threads[0].snoozed_until;
+        assert_eq!(snooze(), until.parse().ok());
+
+        connection.execute(
+            "INSERT INTO orchestration_v2_projection_runtime_requests VALUES ('question', 'thread', 'user_input', 'pending', ?1, NULL, '{}')",
+            [LATER],
+        ).unwrap();
+        assert!(snooze().is_none());
+        connection
+            .execute(
+                "DELETE FROM orchestration_v2_projection_runtime_requests",
+                [],
+            )
+            .unwrap();
+
+        add_run(&connection, "run", 1, "failed", json!({}));
+        connection
+            .execute(
+                "UPDATE orchestration_v2_projection_runs SET completed_at = ?1",
+                [AT],
+            )
+            .unwrap();
+        assert_eq!(snooze(), until.parse().ok());
+        connection
+            .execute(
+                "UPDATE orchestration_v2_projection_runs SET completed_at = ?1",
+                [LATER],
+            )
+            .unwrap();
+        assert!(snooze().is_none());
+        connection
+            .execute("DELETE FROM orchestration_v2_projection_runs", [])
+            .unwrap();
+
+        connection.execute(
+            "UPDATE orchestration_v2_projection_threads SET payload_json = json_set(payload_json, '$.guestShare', json(?1))",
+            [json!({"messages":[{"status":"pending"}]}).to_string()],
+        ).unwrap();
+        assert!(snooze().is_none());
     }
 
     #[test]
