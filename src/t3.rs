@@ -33,6 +33,9 @@ pub struct Tracking {
     settled: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     snoozed: bool,
+    /// Keep a failure already seen during snooze from alerting on wake.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    snoozed_capacity_id: Option<String>,
     /// Keep this cutoff after unarchiving until a new user message arrives.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     archived_at: Option<String>,
@@ -1043,6 +1046,14 @@ fn apply_snapshots_at(state: &mut HookState, snapshots: &[Snapshot], now: DateTi
             let was_settled = previous.is_some_and(|tracking| tracking.settled);
             let was_snoozed = previous.is_some_and(|tracking| tracking.snoozed);
             let snoozed = snoozed_ids.contains(thread.id.as_str());
+            let capacity_id = thread
+                .capacity_alert
+                .as_ref()
+                .map(|event| event.id.as_str());
+            let snoozed_capacity_id =
+                previous.and_then(|tracking| tracking.snoozed_capacity_id.as_deref());
+            let capacity_seen_while_snoozed =
+                capacity_id.is_some() && capacity_id == snoozed_capacity_id;
             let archive_cutoff = previous.and_then(|tracking| tracking.archived_at.as_deref());
             let new_message = archive_cutoff.is_some_and(|at| {
                 thread
@@ -1073,6 +1084,11 @@ fn apply_snapshots_at(state: &mut HookState, snapshots: &[Snapshot], now: DateTi
                 dismissed,
                 settled: false,
                 snoozed: snoozed && archived_at.is_none() && !dismissed,
+                snoozed_capacity_id: if snoozed {
+                    capacity_id.or(snoozed_capacity_id).map(str::to_owned)
+                } else {
+                    None
+                },
                 archived_at: archived_at.map(str::to_owned),
                 offline_at: None,
                 provider_sessions: Vec::new(),
@@ -1130,7 +1146,7 @@ fn apply_snapshots_at(state: &mut HookState, snapshots: &[Snapshot], now: DateTi
                     changed = true;
                 }
                 if let Some(event) = thread.capacity_alert.as_ref().filter(|event| {
-                    !was_snoozed
+                    !capacity_seen_while_snoozed
                         && already_tracked
                         && new_activity
                         && state.capacity_alert.as_ref().is_none_or(|old| {
@@ -2187,6 +2203,79 @@ mod tests {
         assert_eq!(restored.sessions[id].status, Status::NeedsHelp);
         assert!(restored.question_expiry.is_none());
         assert!(restored.capacity_alert.is_none());
+    }
+
+    #[test]
+    fn snoozed_thread_alerts_for_new_capacity_failure_but_does_not_replay_the_old_one() {
+        let (_directory, source, connection) = fixture();
+        let until = "2026-11-06T11:00:00Z";
+        let failed_at = "2026-11-06T10:02:00Z";
+        connection.execute(
+            "UPDATE orchestration_v2_projection_threads SET payload_json = json_set(payload_json, '$.snoozedAt', ?1, '$.snoozedUntil', ?2)",
+            [LATER, until],
+        ).unwrap();
+        let fail = |run, ordinal, at| {
+            add_run(
+                &connection,
+                run,
+                ordinal,
+                "failed",
+                json!({"rootNodeId":"root"}),
+            );
+            connection.execute(
+                "UPDATE orchestration_v2_projection_runs SET completed_at = ?1 WHERE run_id = ?2",
+                [at, run],
+            ).unwrap();
+            connection.execute(
+                "INSERT INTO orchestration_v2_projection_turn_items VALUES (?1, 'thread', ?1, 'root', 'error', 1, 'failed', ?2, '{\"failure\":{\"class\":\"provider_error\",\"code\":\"serverOverloaded\"}}')",
+                [run, at],
+            ).unwrap();
+        };
+        fail("old-failure", 1, AT);
+        let snoozed = read_snapshot(&connection, &source).unwrap();
+        let id = &snoozed.threads[0].id;
+        let mut state = HookState::default();
+        apply_snapshots_at(
+            &mut state,
+            std::slice::from_ref(&snoozed),
+            LATER.parse().unwrap(),
+        );
+        assert!(!state.sessions.contains_key(id));
+        assert!(state.capacity_alert.is_none());
+
+        let mut expired = state.clone();
+        apply_snapshots_at(
+            &mut expired,
+            std::slice::from_ref(&snoozed),
+            until.parse().unwrap(),
+        );
+        assert!(expired.sessions[id].is_capacity());
+        assert!(expired.capacity_alert.is_none());
+
+        connection.execute(
+            "INSERT INTO orchestration_v2_projection_runtime_requests VALUES ('approval', 'thread', 'command', 'pending', ?1, NULL, '{}')",
+            [failed_at],
+        ).unwrap();
+        let approval = read_snapshot(&connection, &source).unwrap();
+        let mut unrelated_wake = state.clone();
+        apply_snapshots_at(&mut unrelated_wake, &[approval], failed_at.parse().unwrap());
+        assert!(unrelated_wake.sessions[id].is_capacity());
+        assert!(unrelated_wake.capacity_alert.is_none());
+        connection
+            .execute(
+                "DELETE FROM orchestration_v2_projection_runtime_requests",
+                [],
+            )
+            .unwrap();
+
+        fail("new-failure", 2, failed_at);
+        let awake = read_snapshot(&connection, &source).unwrap();
+        assert!(awake.threads[0].snoozed_until.is_none());
+        let now = failed_at.parse().unwrap();
+        apply_snapshots_at(&mut state, std::slice::from_ref(&awake), now);
+        assert!(state.sessions[id].is_capacity());
+        assert_eq!(state.capacity_alert, awake.threads[0].capacity_alert);
+        assert!(!apply_snapshots_at(&mut state, &[awake], now));
     }
 
     #[test]

@@ -720,7 +720,6 @@ fn read_threads(
         "threads",
         json!({"allProjects":true,"includeSubagents":true}),
     )?;
-    let observed_at = Utc::now().to_rfc3339();
     let mut snapshot = Snapshot {
         source: source.key.clone(),
         online: true,
@@ -794,8 +793,8 @@ fn read_threads(
         }
         snapshot.threads.push(thread);
     }
-    // The active list omits archived threads. Check only previously known IDs
-    // to get the peer's archive cutoff without downloading their full history.
+    // The active list omits archived threads. Check previously known IDs to
+    // confirm their status without downloading their full history.
     let mut missing: HashSet<_> = tracked
         .iter()
         .filter(|id| !seen.contains(*id))
@@ -809,31 +808,20 @@ fn read_threads(
     for (index, id) in missing.into_iter().enumerate() {
         let full_id = format!("{}{id}", source.key);
         cache.remove(&full_id);
-        // If the peer cannot describe an omitted thread, keep it hidden until
-        // a message newer than this successful list poll is visible.
-        let detail = if index < MAX_ARCHIVE_LOOKUPS {
-            let arguments =
-                json!({"threadId":id,"view":"messages","limit":1,"runLimit":1,"maxCharsPerItem":1});
-            match client.call("t3_thread_read", arguments) {
-                Ok(detail) => Some(detail),
-                Err(error) if error.is::<ThreadNotFound>() => {
-                    snapshot.deleted_threads.insert(full_id);
-                    continue;
-                }
-                Err(_) => None,
-            }
-        } else {
-            None
-        };
-        let record = detail
-            .as_ref()
-            .map(|detail| &detail["thread"])
-            .filter(|record| record["threadId"] == id);
-        if record.is_some_and(|record| record["archived"] == false) {
+        if index >= MAX_ARCHIVE_LOOKUPS {
             continue;
         }
-        let cutoff = record.and_then(archive_cutoff).unwrap_or(&observed_at);
-        snapshot.archived_threads.insert(full_id, cutoff.to_owned());
+        let arguments =
+            json!({"threadId":id,"view":"messages","limit":1,"runLimit":1,"maxCharsPerItem":1});
+        match client.call("t3_thread_read", arguments) {
+            Ok(detail) if detail["thread"]["threadId"] == id => {
+                mark_hidden(&mut snapshot, &full_id, &detail["thread"]);
+            }
+            Err(error) if error.is::<ThreadNotFound>() => {
+                snapshot.deleted_threads.insert(full_id);
+            }
+            _ => {}
+        }
     }
     Ok(snapshot)
 }
@@ -1546,11 +1534,13 @@ mod tests {
         let resumed_at = "2026-11-06T10:03:00Z";
         let mut replies = Vec::new();
         for (listed_at, archived, latest_user) in [
-            (Some(AT), false, AT),
-            (None, false, AT),
-            (None, true, AT),
-            (Some(LATER), false, AT),
-            (Some(resumed_at), false, resumed_at),
+            (Some(AT), Some(false), AT),
+            (None, Some(false), AT),
+            (None, None, AT),
+            (Some(AT), Some(false), AT),
+            (None, Some(true), AT),
+            (Some(LATER), Some(false), AT),
+            (Some(resumed_at), Some(false), resumed_at),
         ] {
             let listed = listed_at.map(|at| json!({"threadId":"thread","updatedAt":at,"title":"Thread","status":"completed"}));
             replies.push(reply(
@@ -1561,6 +1551,13 @@ mod tests {
                 replies.len() as u64 + 1,
                 json!({"structuredContent":{"threads":listed.into_iter().collect::<Vec<_>>(),"nextCursor":null}}),
             ));
+            let Some(archived) = archived else {
+                replies.push(reply(
+                    replies.len() as u64 + 1,
+                    json!({"isError":true,"content":[{"type":"text","text":"Temporary failure."}]}),
+                ));
+                continue;
+            };
             let mut metadata = detail();
             metadata["archived"] = json!(archived);
             metadata["updatedAt"] = json!(listed_at.unwrap_or(LATER));
@@ -1574,7 +1571,15 @@ mod tests {
         let mut client = client(url);
         let mut state = crate::state::HookState::default();
         let path = directory.path().join("state.json");
-        for visible in [true, true, false, false, true] {
+        for status in [
+            Some(Status::Inactive),
+            Some(Status::Done),
+            Some(Status::Done),
+            Some(Status::Inactive),
+            None,
+            None,
+            Some(Status::Inactive),
+        ] {
             // A polling process can restart between any two reads.
             std::fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
             let tracked = remote_tracking(&path).unwrap();
@@ -1587,7 +1592,10 @@ mod tests {
             )
             .unwrap();
             super::super::apply_snapshots(&mut state, &[snapshot]);
-            assert_eq!(state.sessions.contains_key(&thread_id), visible);
+            assert_eq!(
+                state.sessions.get(&thread_id).map(|row| &row.status),
+                status.as_ref()
+            );
         }
         worker.join().unwrap();
     }
