@@ -17,6 +17,10 @@ desktop task through its task link (also when the app is named ChatGPT). If its 
 can't be focused, a Codex session opens its task link in the Codex app. On macOS,
 a T3 Code row opens its exact thread in the matching T3 Code app.
 
+In the terminal dashboard, use **↑** and **↓** to select a session. The selection
+follows that session when the list reorders. Press **Enter** to open it or **x**
+to dismiss it.
+
 <a name="session-names"></a>
 
 ## Session names

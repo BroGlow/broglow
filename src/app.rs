@@ -194,13 +194,20 @@ impl App {
             .map(|s| (s.session_id.clone(), s.status.clone()))
             .collect();
 
-        // Preserve selection if possible
-        let selected = self.table_state.selected().unwrap_or(0);
+        self.replace_sessions(sessions);
+    }
+
+    fn replace_sessions(&mut self, sessions: Vec<DisplaySession>) {
+        // Status changes and project grouping can move the target of Enter or x.
+        let index = self.table_state.selected().unwrap_or(0);
+        let selected = self.sessions.get(index).and_then(|current| {
+            sessions
+                .iter()
+                .position(|row| row.session_id == current.session_id)
+        });
+        let fallback = || sessions.len().checked_sub(1).map(|last| index.min(last));
+        self.table_state.select(selected.or_else(fallback));
         self.sessions = sessions;
-        if !self.sessions.is_empty() {
-            self.table_state
-                .select(Some(selected.min(self.sessions.len() - 1)));
-        }
     }
 
     fn next(&mut self) {
@@ -557,9 +564,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn grouped_rows_brighten_the_project_on_the_first_row_of_each_run() {
-        let session = |id: &str, project: &str| DisplaySession {
+    fn session(id: &str, project: &str) -> DisplaySession {
+        DisplaySession {
             session_id: id.into(),
             name: format!("Task {id}"),
             status: Status::Active,
@@ -569,7 +575,31 @@ mod tests {
             last_updated: String::new(),
             host: None,
             harness: None,
-        };
+        }
+    }
+
+    #[test]
+    fn refresh_follows_the_selected_session_until_it_disappears() {
+        let mut app = app();
+        let a = session("a", "project");
+        let b = session("b", "project");
+        app.replace_sessions(vec![a.clone(), b.clone()]);
+        app.next();
+        app.replace_sessions(vec![b.clone(), a.clone()]);
+        assert_eq!(app.table_state.selected(), Some(0));
+
+        app.replace_sessions(vec![a.clone(), b]);
+        assert_eq!(app.table_state.selected(), Some(1));
+        app.replace_sessions(vec![a.clone()]);
+        assert_eq!(app.table_state.selected(), Some(0));
+        app.replace_sessions(vec![]);
+        assert_eq!(app.table_state.selected(), None);
+        app.replace_sessions(vec![a]);
+        assert_eq!(app.table_state.selected(), Some(0));
+    }
+
+    #[test]
+    fn grouped_rows_brighten_the_project_on_the_first_row_of_each_run() {
         let mut app = app();
         app.sessions = vec![
             session("a", "recco"),
