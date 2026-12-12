@@ -117,10 +117,11 @@ class FirmwareNotices:
 def local_firmware_notices() -> FirmwareNotices | None:
     build = firmware.C3 / ".pio/build/esp32-c3-supermini"
     platformio = Path.home() / ".platformio/packages"
-    toolchain = platformio / "toolchain-riscv32-esp"
-    if not (build / "firmware.map").is_file() or not toolchain.is_dir():
+    if not (build / "firmware.map").is_file():
         return None
-    framework = platformio / "framework-arduinoespressif32"
+    framework, toolchain = notices.firmware_packages(platformio, build / "firmware.map")
+    if not toolchain.is_dir():
+        return None
     document, archives = notices.firmware_notices(
         framework, toolchain, build / "firmware.map"
     )
@@ -330,6 +331,35 @@ def test_local_firmware_notices_cover_linked_archives(
         "libBLE.a",
         "libc.a",
     }
+
+
+def test_firmware_packages_follow_linked_versions_instead_of_local_defaults(
+    tmp_path: Path,
+) -> None:
+    packages = tmp_path / "packages"
+    linker_map = tmp_path / "firmware.map"
+    framework = "framework-arduinoespressif32@4.20017.0+sha.abc"
+    toolchain = "toolchain-riscv32-esp@8.4.0+2021r2-patch5"
+    linked = (
+        f"/other/core/packages/{framework}/tools/sdk/lib/libdriver.a(gpio.o)\n"
+        f"C:\\pio\\packages\\{toolchain}\\lib\\libc.a(memcpy.o)\n"
+    )
+    default = "/other/core/packages/framework-arduinoespressif32/lib/libdriver.a(x.o)\n"
+    linker_map.write_text(linked + "Discarded input sections\n" + default)
+    assert notices.firmware_packages(packages, linker_map) == (
+        packages / framework,
+        packages / toolchain,
+    )
+    linker_map.write_text(default)
+    assert notices.firmware_packages(packages, linker_map) == (
+        packages / "framework-arduinoespressif32",
+        packages / "toolchain-riscv32-esp",
+    )
+    linker_map.write_text(linked + default)
+    with pytest.raises(
+        notices.NoticeError, match="Multiple framework-arduinoespressif32"
+    ):
+        notices.firmware_packages(packages, linker_map)
 
 
 def test_new_firmware_library_requires_notice_review(tmp_path: Path) -> None:

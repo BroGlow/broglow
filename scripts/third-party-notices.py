@@ -12,6 +12,7 @@ packages) or from reviewed upstream copies under licenses/. Nothing is invented.
 
 import argparse
 import hashlib
+from itertools import takewhile
 import json
 import os
 from pathlib import Path
@@ -751,9 +752,35 @@ FIRMWARE_ARCHIVES = {
 }
 
 
-def linked_archives(map_text):
+def linked_inputs(map_path):
+    """Read only the archive list at the start of the GNU ld map."""
+    with map_path.open(encoding="utf-8", errors="replace") as lines:
+        return "".join(
+            takewhile(
+                lambda line: not line.startswith("Discarded input sections"), lines
+            )
+        ).replace("\\", "/")
+
+
+def firmware_packages(packages, map_path):
+    """Use the PlatformIO packages the linker saw, including side-by-side versions."""
+    loaded = linked_inputs(map_path)
+
+    def package(name):
+        # Take only the package name. The build host's absolute paths may differ.
+        names = set(re.findall(rf"/packages/({name}(?:@[^/\n]+)?)/", loaded))
+        if len(names) > 1:
+            raise NoticeError(
+                f"Multiple {name} packages in {map_path}: {sorted(names)}"
+            )
+        return packages / next(iter(names), name)
+
+    return package("framework-arduinoespressif32"), package("toolchain-riscv32-esp")
+
+
+def linked_archives(map_path):
     """Return {archive file name: number of linked members} from a GNU ld map."""
-    loaded = map_text.split("\nDiscarded input sections", 1)[0]
+    loaded = linked_inputs(map_path)
     members = {}
     for path, member in re.findall(r"(?m)^(\S+\.a)\(([^)]+)\)$", loaded):
         members.setdefault(Path(path).name, set()).add(member)
@@ -771,7 +798,7 @@ def first_notice(path):
 
 def firmware_notices(framework, toolchain, map_path):
     """Return Markdown notices for the firmware image described by map_path."""
-    archives = linked_archives(read_text(map_path))
+    archives = linked_archives(map_path)
     unknown = sorted(set(archives) - set(FIRMWARE_ARCHIVES))
     if unknown:
         raise NoticeError(
@@ -895,11 +922,8 @@ def main():
                 )
         else:
             packages = args.platformio_core / "packages"
-            document, archives = firmware_notices(
-                packages / "framework-arduinoespressif32",
-                packages / "toolchain-riscv32-esp",
-                args.map,
-            )
+            framework, toolchain = firmware_packages(packages, args.map)
+            document, archives = firmware_notices(framework, toolchain, args.map)
             args.output.write_text(document, encoding="utf-8", newline="\n")
             print(f"{args.output}: {len(archives)} linked archives")
     except NoticeError as error:

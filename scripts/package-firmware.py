@@ -145,17 +145,21 @@ def package_firmware(destination, platformio_core, version):
     stale = firmware_version_tool.stale()
     require(stale is None, f"Firmware version lock: {stale}")
     build = C3 / ".pio/build/esp32-c3-supermini"
-    framework = platformio_core / "packages/framework-arduinoespressif32"
-    framework_version = json.loads((framework / "package.json").read_text())["version"]
-    require(
-        framework_version.startswith("4.20017."),
-        "Expected pinned Arduino-ESP32 2.0.17.",
-    )
-    toolchain = platformio_core / "packages/toolchain-riscv32-esp"
     linker_map = build / "firmware.map"
     require(
         linker_map.is_file(),
         f"Missing {linker_map}; build the pinned PlatformIO project first.",
+    )
+    try:
+        framework, toolchain = notices.firmware_packages(
+            platformio_core / "packages", linker_map
+        )
+    except notices.NoticeError as error:
+        raise SystemExit(f"Firmware packages: {error}")
+    framework_version = json.loads((framework / "package.json").read_text())["version"]
+    require(
+        framework_version.startswith("4.20017."),
+        "Expected pinned Arduino-ESP32 2.0.17.",
     )
     segments = [
         (0x0000, build / "bootloader.bin"),
