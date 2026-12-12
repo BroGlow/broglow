@@ -382,9 +382,10 @@ and existing session/aggregate consumers.
 ## Conventions & gotchas
 
 - **First-run auto-setup is asymmetric on purpose** (main.rs). Both entry points check
-  `already_set_up()` (the data dir exists; `register_hooks` creates it, `uninstall`
-  removes it — harness-agnostic, since a Codex-only machine has no Claude settings)
-  and act only when it's false. The **TUI** (`first_run_setup_tui`) runs the *full* `install_hooks`
+  `already_set_up()` and act only when the data directory is missing. This also
+  works on Codex-only machines without Claude settings. `register_hooks` creates
+  the directory. `uninstall` removes only the default directory and preserves
+  custom `BROGLOW_HOME` paths. The **TUI** (`first_run_setup_tui`) runs the *full* `install_hooks`
   (hooks + autostart), so first launch can finish setup after installing our binary. The
   **tray daemon** (`first_run_setup_daemon`) runs `register_hooks` **only** — never
   autostart: the daemon is already running, and bootstrapping/kickstarting its own

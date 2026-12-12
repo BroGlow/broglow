@@ -125,7 +125,7 @@ broglow                         Open the terminal dashboard
 broglow ble pair                Set up a flashed C3 over USB and pair it over Bluetooth (macOS)
 broglow ble status              Check whether status reaches the lamp
 broglow dashboard-button show   Show terminal-dashboard buttons in the tray app
-broglow uninstall               Remove hooks, autostart, the app (macOS) and all BroGlow data
+broglow uninstall               Remove hooks, autostart, the app (macOS) and the default data directory
 ```
 
 Needs input always wins (red); in **Settings** (macOS and Windows) choose whether

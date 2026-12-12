@@ -231,9 +231,13 @@ pub const HOME_ENV: &str = "BROGLOW_HOME";
 pub const DATA_DIR_NAME: &str = ".broglow";
 
 pub fn data_dir() -> PathBuf {
-    if let Some(home) = std::env::var_os(HOME_ENV).filter(|home| !home.is_empty()) {
-        return PathBuf::from(home);
-    }
+    std::env::var_os(HOME_ENV)
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(default_data_dir)
+}
+
+pub fn default_data_dir() -> PathBuf {
     dirs::home_dir()
         .expect("Home directory must exist")
         .join(DATA_DIR_NAME)

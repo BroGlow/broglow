@@ -1069,5 +1069,7 @@ holds the previous app; keep it until BroGlow works again.
 
 `broglow uninstall` removes the login service, the app, BroGlow's hooks and
 `~/.broglow` (session state, logs and lamp settings, including saved lamp IDs).
-It keeps `~/.cargo/bin/broglow`. Do not use it for routine troubleshooting. To remove
+If `BROGLOW_HOME` points elsewhere, uninstall leaves both directories intact.
+Review the custom directory before removing any files yourself. Uninstall also
+keeps `~/.cargo/bin/broglow`. Do not use it for routine troubleshooting. To remove
 BroGlow on purpose, run `broglow ble off` first, then `broglow uninstall`.

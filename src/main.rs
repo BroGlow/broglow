@@ -54,7 +54,7 @@ struct Cli {
 enum Commands {
     /// Install agent hooks, enable start at login and launch the tray app
     Install,
-    /// Uninstall hooks and clean up
+    /// Remove hooks, autostart and default data. Keep custom BROGLOW_HOME directories.
     Uninstall,
     /// Run the menu bar / system tray daemon (foreground)
     Menubar,
@@ -448,15 +448,43 @@ fn uninstall_hooks() -> anyhow::Result<()> {
     // Stop the daemon before deleting its bundle/state.
     uninstall_autostart()?;
 
-    // Remove hook state and logs
-    let dir = config::data_dir();
-    if dir.exists() {
-        std::fs::remove_dir_all(&dir)?;
-        println!("Removed {}", dir.display());
-    }
+    remove_data_dir(&config::data_dir(), &config::default_data_dir())?;
 
     println!("\nUninstall complete.");
     Ok(())
+}
+
+fn remove_data_dir(dir: &std::path::Path, default: &std::path::Path) -> anyhow::Result<()> {
+    // BROGLOW_HOME may point at a shared directory, even the user's home.
+    if dir != default {
+        println!("Kept custom BROGLOW_HOME directory {}", dir.display());
+    } else if default.exists() {
+        std::fs::remove_dir_all(default)?;
+        println!("Removed {}", default.display());
+    }
+    Ok(())
+}
+
+#[test]
+fn uninstall_removes_only_the_default_data_directory_when_in_use() {
+    let home = tempfile::tempdir().unwrap();
+    let default = home.path().join(".broglow");
+    let custom = home.path().join("shared/.broglow");
+    std::fs::create_dir(&default).unwrap();
+    std::fs::create_dir_all(&custom).unwrap();
+    std::fs::write(custom.join("config.json"), "{}").unwrap();
+    std::fs::write(custom.join("notes"), "keep").unwrap();
+
+    remove_data_dir(&custom, &default).unwrap();
+    assert!(default.is_dir());
+    assert!(custom.join("config.json").is_file());
+    assert_eq!(
+        std::fs::read_to_string(custom.join("notes")).unwrap(),
+        "keep"
+    );
+
+    remove_data_dir(&default, &default).unwrap();
+    assert!(!default.exists());
 }
 
 // ----------------------------------------------------------------------------

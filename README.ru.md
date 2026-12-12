@@ -136,7 +136,7 @@ broglow                         Открыть терминальную пане
 broglow ble pair                Настроить прошитую C3 через USB и выполнить сопряжение по Bluetooth (macOS)
 broglow ble status              Показать, доходят ли статусы до лампы
 broglow dashboard-button show   Показать в приложении кнопки терминальной панели
-broglow uninstall               Удалить хуки, автозапуск, приложение (macOS) и все данные BroGlow
+broglow uninstall               Удалить хуки, автозапуск, приложение (macOS) и стандартный каталог данных
 ```
 
 Запрос ввода всегда имеет приоритет (красный); в **Settings** (macOS и Windows) можно
