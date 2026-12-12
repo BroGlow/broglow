@@ -745,6 +745,7 @@ mod tests {
                     "state::tests::app_generated_codex_rows_do_not_reach_the_display_or_lamp",
                 ])
                 .env("HOME", home.path())
+                .env_remove(crate::config::HOME_ENV)
                 .env("T3CODE_HOME", home.path().join(".t3"))
                 .env(crate::codex::HOME_ENV, home.path().join("codex"))
                 .env("BROGLOW_TEST_BACKGROUND", "1")
@@ -885,6 +886,7 @@ mod tests {
                     "state::tests::codex_renames_refresh_without_hooks",
                 ])
                 .env("HOME", home.path())
+                .env_remove(crate::config::HOME_ENV)
                 .env("T3CODE_HOME", home.path().join(".t3"))
                 .env(crate::codex::HOME_ENV, home.path().join("codex"))
                 .env("BROGLOW_TEST_RENAME", "1")

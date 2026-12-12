@@ -68,6 +68,7 @@ after(() => {
  *  developer's state, including when an assertion or timeout aborts the test. */
 function sandbox(t) {
   const home = mkdtempSync(join(tmpdir(), "broglow-home-"));
+  const env = { ...process.env, HOME: home, BROGLOW_HOME: join(home, ".broglow"), PLUGIN_FILE };
   const children = [];
   t.after(async () => {
     for (const child of children) {
@@ -79,10 +80,10 @@ function sandbox(t) {
     rmSync(home, { recursive: true, force: true });
   });
   return {
-    home,
+    home, env,
     async newSession(ctx = { directory: "/tmp/oc-proj" }) {
       const child = fork(join(HERE, "plugin-child.mjs"), [JSON.stringify(ctx)], {
-        env: { ...process.env, HOME: home, PLUGIN_FILE },
+        env,
         execArgv: [],
         stdio: ["ignore", "inherit", "inherit", "ipc"],
       });
@@ -325,11 +326,11 @@ for (const { name, firstEvent, signal } of [
   test(`process exit ends the ${name}`, {
     skip: isWindows && "unix-only",
   }, async (t) => {
-    const { home } = sandbox(t);
+    const { home, env } = sandbox(t);
     const id = "ses_exit";
 
     execFileSync(process.execPath, [join(HERE, "exit-child.mjs")], {
-      env: { ...process.env, HOME: home, PLUGIN_FILE, SESSION_ID: id, FIRST_EVENT: firstEvent,
+      env: { ...env, SESSION_ID: id, FIRST_EVENT: firstEvent,
         EXIT_SIGNAL: signal || "" },
       stdio: "inherit",
       timeout: 10000,

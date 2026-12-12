@@ -914,6 +914,7 @@ mod tests {
                     "usage::tests::scans_codex_without_claude_projects",
                 ])
                 .env("HOME", home.path())
+                .env_remove(crate::config::HOME_ENV)
                 .env(crate::codex::HOME_ENV, home.path().join("codex"))
                 .env("BROGLOW_TEST_CODEX_USAGE", "1")
                 .output()
@@ -960,6 +961,7 @@ mod tests {
                     "usage::tests::scan_includes_archives_and_subagents_and_resets_on_new_day",
                 ])
                 .env("HOME", home.path())
+                .env_remove(crate::config::HOME_ENV)
                 .env(crate::codex::HOME_ENV, home.path().join("codex"))
                 .env("BROGLOW_TEST_MIXED_USAGE", "1")
                 .output()

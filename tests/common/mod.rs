@@ -20,10 +20,12 @@ pub fn temp_home() -> TempDir {
 /// Isolate every agent's files and prevent an install from starting a real tray.
 /// Only available where dirs::home_dir honors HOME.
 #[cfg(unix)]
-pub fn command(home: &TempDir) -> Command {
-    let mut command = broglow();
+pub fn sandboxed_process(home: &TempDir) -> std::process::Command {
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_broglow"));
     command
         .env("HOME", home.path())
+        // An inherited override takes precedence over HOME, even during uninstall.
+        .env_remove("BROGLOW_HOME")
         .env("CODEX_HOME", codex_home(home))
         .env("COPILOT_HOME", home.path().join(".copilot"))
         .env("T3CODE_HOME", home.path().join(".t3"))
@@ -34,6 +36,11 @@ pub fn command(home: &TempDir) -> Command {
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY");
     command
+}
+
+#[cfg(unix)]
+pub fn command(home: &TempDir) -> Command {
+    Command::from_std(sandboxed_process(home))
 }
 
 pub fn state_path(home: &TempDir) -> PathBuf {

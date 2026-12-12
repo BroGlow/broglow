@@ -1949,6 +1949,7 @@ mod tests {
                     "--nocapture",
                 ])
                 .env("HOME", home.path())
+                .env(crate::config::HOME_ENV, home.path().join(".broglow"))
                 .env("T3CODE_HOME", home.path().join(".t3"))
                 .env("BROGLOW_TEST_EMPTY_REMOTE_POLL", "1")
                 .output()

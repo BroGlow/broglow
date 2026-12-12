@@ -110,6 +110,9 @@ jobs:
       # driven through the real binary (unix), install/uninstall (Linux), and
       # CLI smoke tests (all platforms).
       - name: Test
+        # Exercise isolation even when the developer has a custom data directory.
+        env:
+          BROGLOW_HOME: ${{ runner.temp }}/broglow-parent
         run: cargo test --locked
 
   # opencode↔broglow integration: drive the REAL embedded plugin
@@ -145,6 +148,8 @@ jobs:
           node-version: '24'
 
       - name: opencode plugin integration tests
+        env:
+          BROGLOW_HOME: ${{ runner.temp }}/broglow-parent
         run: node --test tests/js/*.test.mjs
 
       - name: Homepage tests

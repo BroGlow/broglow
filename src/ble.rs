@@ -1925,6 +1925,7 @@ mod mac {
                         "ble::mac::tests::preview_is_ephemeral_and_wakes_every_lamp",
                     ])
                     .env("HOME", home.path())
+                    .env_remove(crate::config::HOME_ENV)
                     .env("BROGLOW_PREVIEW_TEST_HOME", home.path())
                     .output()
                     .unwrap();
@@ -2390,6 +2391,7 @@ mod mac {
                         "ble::mac::tests::worker_shares_sightings_only_while_setup_asks",
                     ])
                     .env("HOME", home.path())
+                    .env_remove(crate::config::HOME_ENV)
                     .env("BROGLOW_SIGHTINGS_TEST_HOME", home.path())
                     .output()
                     .unwrap();

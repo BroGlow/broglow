@@ -21,9 +21,7 @@ fn dashboard_visibility_persists_without_touching_other_settings_or_installing()
     let home = tempfile::tempdir().unwrap();
     let path = home.path().join(".broglow/config.json");
     let run = |value: &str| {
-        broglow()
-            .env("HOME", home.path())
-            .env("T3CODE_HOME", home.path().join(".t3"))
+        common::command(&home)
             .args(["dashboard-button", value])
             .assert()
     };
@@ -90,9 +88,7 @@ fn concurrent_settings_commands_preserve_disjoint_edits() {
     let mut children: Vec<_> = edits
         .iter()
         .map(|args| {
-            std::process::Command::new(broglow().get_program())
-                .env("HOME", home.path())
-                .env("T3CODE_HOME", home.path().join(".t3"))
+            common::sandboxed_process(&home)
                 .args(args)
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
@@ -144,19 +140,13 @@ fn usb_pair_failure_restores_configuration_and_forwards_the_explicit_port() {
     std::fs::write(&path, original).unwrap();
     let missing_port = home.path().join("nonexistent-serial-port");
     let invoke = |automatic| {
-        let mut command = broglow();
+        let mut command = common::command(&home);
         if automatic {
             command.arg("ble").arg("pair").arg("--automatic");
         } else {
             command.args(["ble", "pair"]);
         }
-        command
-            .env("HOME", home.path())
-            .env("T3CODE_HOME", home.path().join(".t3"))
-            .arg("--port")
-            .arg(&missing_port)
-            .assert()
-            .failure()
+        command.arg("--port").arg(&missing_port).assert().failure()
     };
     let failed = invoke(false);
     assert!(String::from_utf8_lossy(&failed.get_output().stderr).contains("Opening USB lamp"));
@@ -186,9 +176,7 @@ fn usb_pair_failure_restores_configuration_and_forwards_the_explicit_port() {
             .open(dir.join(".lamp.lock"))
             .unwrap();
         worker.lock().unwrap();
-        let child = std::process::Command::new(broglow().get_program())
-            .env("HOME", home.path())
-            .env("T3CODE_HOME", home.path().join(".t3"))
+        let child = common::sandboxed_process(&home)
             .args(["ble", "pair", "--automatic", "--port"])
             .arg(&missing_port)
             .stdout(Stdio::null())
@@ -205,9 +193,7 @@ fn usb_pair_failure_restores_configuration_and_forwards_the_explicit_port() {
             assert!(Instant::now() < deadline, "setup did not pause its worker");
             std::thread::sleep(Duration::from_millis(10));
         }
-        broglow()
-            .env("HOME", home.path())
-            .env("T3CODE_HOME", home.path().join(".t3"))
+        common::command(&home)
             .timeout(Duration::from_secs(3))
             .args(["dashboard-button", "show"])
             .assert()
@@ -252,12 +238,7 @@ fn remembered_lamps_add_remove_and_list_without_radio() {
     )
     .unwrap();
     let run = |args: &[&str]| {
-        broglow()
-            .env("HOME", home.path())
-            .env("T3CODE_HOME", home.path().join(".t3"))
-            .args(args)
-            .assert()
-            .success();
+        common::command(&home).args(args).assert().success();
     };
     run(&["ble", "add", &second.to_uppercase()]);
     run(&["ble", "add", first]);
@@ -272,9 +253,7 @@ fn remembered_lamps_add_remove_and_list_without_radio() {
     assert_eq!(cfg["lamp_names"][first], "Дом 💡");
     assert_eq!(cfg["lamp_names"][second], "Office");
     for name in ["a".repeat(41), "a\nb".into()] {
-        broglow()
-            .env("HOME", home.path())
-            .env("T3CODE_HOME", home.path().join(".t3"))
+        common::command(&home)
             .args(["ble", "rename", first, &name])
             .assert()
             .failure();
@@ -286,9 +265,7 @@ fn remembered_lamps_add_remove_and_list_without_radio() {
     assert!(cleared["lamp_names"].get(first).is_none());
     assert_eq!(cleared["lamp_names"][second], "Office");
     run(&["ble", "rename", first, "Дом 💡"]);
-    let listed = broglow()
-        .env("HOME", home.path())
-        .env("T3CODE_HOME", home.path().join(".t3"))
+    let listed = common::command(&home)
         .args(["ble", "list"])
         .assert()
         .success();
@@ -305,9 +282,7 @@ fn remembered_lamps_add_remove_and_list_without_radio() {
     assert_eq!(cfg["led_brightness"], 37);
     assert_eq!(cfg["custom"], 42);
     for id in [second, "invalid"] {
-        broglow()
-            .env("HOME", home.path())
-            .env("T3CODE_HOME", home.path().join(".t3"))
+        common::command(&home)
             .args(["ble", "remove", id])
             .assert()
             .failure();
@@ -328,9 +303,7 @@ fn remembered_lamps_add_remove_and_list_without_radio() {
     assert_eq!(cfg["led_brightness"], 37);
     assert_eq!(cfg["custom"], 42);
     std::fs::write(&path, "{corrupt").unwrap();
-    broglow()
-        .env("HOME", home.path())
-        .env("T3CODE_HOME", home.path().join(".t3"))
+    common::command(&home)
         .args(["ble", "remove", first])
         .assert()
         .failure();
@@ -357,12 +330,7 @@ fn brightness_settings_are_independent_and_save_offline_without_enabling() {
     )
     .unwrap();
     let run = |args: &[&str]| {
-        broglow()
-            .env("HOME", home.path())
-            .env("T3CODE_HOME", home.path().join(".t3"))
-            .args(args)
-            .assert()
-            .success();
+        common::command(&home).args(args).assert().success();
     };
     run(&["ble", "brightness", "0", "--id", first]);
     run(&["ble", "brightness", "100", "--id", &second.to_uppercase()]);
@@ -390,12 +358,7 @@ fn brightness_settings_are_independent_and_save_offline_without_enabling() {
             "00000000-0000-0000-0000-000000000000",
         ],
     ] {
-        broglow()
-            .env("HOME", home.path())
-            .env("T3CODE_HOME", home.path().join(".t3"))
-            .args(args)
-            .assert()
-            .failure();
+        common::command(&home).args(args).assert().failure();
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
     }
     run(&["ble", "brightness", "40"]);
@@ -413,12 +376,7 @@ fn brightness_settings_are_independent_and_save_offline_without_enabling() {
         vec!["ble", "brightness", "20"],
         vec!["ble", "brightness", "20", "--id", first],
     ] {
-        broglow()
-            .env("HOME", home.path())
-            .env("T3CODE_HOME", home.path().join(".t3"))
-            .args(args)
-            .assert()
-            .failure();
+        common::command(&home).args(args).assert().failure();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{corrupt");
     }
 }
@@ -436,9 +394,7 @@ fn ble_selection_preserves_settings_without_radio() {
     )
     .unwrap();
     let id = "11111111-2222-3333-4444-555555555555";
-    broglow()
-        .env("HOME", home.path())
-        .env("T3CODE_HOME", home.path().join(".t3"))
+    common::command(&home)
         .args(["ble", "add", id])
         .assert()
         .success();
@@ -449,25 +405,19 @@ fn ble_selection_preserves_settings_without_radio() {
     assert_eq!(cfg["led_enabled"], true);
     assert_eq!(cfg["custom"], 42);
     assert_eq!(cfg["led_port"], "keep");
-    broglow()
-        .env("HOME", home.path())
-        .env("T3CODE_HOME", home.path().join(".t3"))
+    common::command(&home)
         .args(["ble", "add", "invalid"])
         .assert()
         .failure();
     assert_eq!(std::fs::read(&path).unwrap(), selected);
-    broglow()
-        .env("HOME", home.path())
-        .env("T3CODE_HOME", home.path().join(".t3"))
+    common::command(&home)
         .args(["ble", "off"])
         .assert()
         .success();
     let cfg: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(cfg["ble_peripherals"], serde_json::json!([id]));
     assert_eq!(cfg["led_enabled"], false);
-    broglow()
-        .env("HOME", home.path())
-        .env("T3CODE_HOME", home.path().join(".t3"))
+    common::command(&home)
         .args(["ble", "on"])
         .assert()
         .success();
@@ -476,9 +426,7 @@ fn ble_selection_preserves_settings_without_radio() {
     assert_eq!(cfg["led_transport"], "ble");
     assert_eq!(cfg["led_enabled"], true);
     std::fs::write(&path, "{corrupt").unwrap();
-    broglow()
-        .env("HOME", home.path())
-        .env("T3CODE_HOME", home.path().join(".t3"))
+    common::command(&home)
         .args(["ble", "usb"])
         .assert()
         .failure();
@@ -493,9 +441,7 @@ fn flash_needs_release_images_and_a_reachable_lamp_without_touching_settings() {
     let missing_port = home.path().join("nonexistent-serial-port");
 
     // The test binary has no release layout around it.
-    let failed = broglow()
-        .env("HOME", home.path())
-        .env("T3CODE_HOME", home.path().join(".t3"))
+    let failed = common::command(&home)
         .args(["flash", "--yes", "--port"])
         .arg(&missing_port)
         .assert()
@@ -508,9 +454,7 @@ fn flash_needs_release_images_and_a_reachable_lamp_without_touching_settings() {
         std::fs::write(images.join(name), [0xAA; 16]).unwrap();
     }
     std::fs::write(images.join("firmware.bin"), b"\0lamp=%s\nversion=9.9.9\n").unwrap();
-    let failed = broglow()
-        .env("HOME", home.path())
-        .env("T3CODE_HOME", home.path().join(".t3"))
+    let failed = common::command(&home)
         .args(["flash", "--yes", "--firmware"])
         .arg(&images)
         .arg("--port")
