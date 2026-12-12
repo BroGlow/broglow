@@ -83,8 +83,8 @@ brew install broglow/tap/broglow
 broglow install
 ```
 
-To install a specific release instead, use `broglow/tap/broglow@VERSION`, for example
-`brew install broglow/tap/broglow@1.0.0`; brew prints how to put it first on your `PATH`.
+To [install a specific release](site/guide/en/installation.md#homebrew), use
+`broglow/tap/broglow@VERSION` and run that version's executable by its full path.
 
 For the Mac package from Releases, Windows, Linux or a build from source, see
 [alternative installations](site/guide/en/alternatives.md). No board is flashed by

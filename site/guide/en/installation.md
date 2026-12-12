@@ -18,18 +18,31 @@ brew install broglow/tap/broglow
 broglow install
 ```
 
-`broglow install` is a required step: it registers BroGlow's hooks in your coding
-agents (Claude Code always; Codex, opencode and GitHub Copilot CLI when they are
-installed), installs the menu-bar app and starts it at login. No Homebrew, or on
-Windows or Linux? See [Alternative installations](alternatives.md).
-T3 Code is detected automatically from local state without hooks; see
-[T3 Code setup](agents.md#t3-code-setup).
+The required `broglow install` step installs the menu-bar app and starts it at
+login. It sets up only the agents it detects, adding hooks for Claude Code,
+Codex and GitHub Copilot CLI and a plugin for opencode. In Codex,
+[review the hooks](agents.md#codex-setup). [T3 Code](agents.md#t3-code-setup)
+works automatically without hooks. No Homebrew, or on Windows or Linux?
+See [Alternative installations](alternatives.md).
+
+If Homebrew asks you to trust a formula, review it first. The
+[tap guide](https://github.com/BroGlow/homebrew-tap) explains how to
+limit trust to BroGlow.
 
 To update later, open Settings in the menu-bar app: it shows your version and, after
 a quiet check (once at startup, or on **Check for updates**), whether a newer release
 exists. **Update via Homebrew** runs `brew update && brew upgrade broglow && broglow install`
 and restarts the app; the same commands work from a terminal. The startup check is
 one request to GitHub with nothing about you in it; a Settings switch turns it off.
+
+**Specific releases.** Homebrew keeps versioned formulas off your default
+`PATH`. To use one, run its executable directly. The following example sets
+up version 1.5.2 for the same menu-bar app and hooks.
+
+```bash
+brew install broglow/tap/broglow@1.5.2
+"$(brew --prefix broglow@1.5.2)/bin/broglow" install
+```
 
 <a name="open"></a>
 

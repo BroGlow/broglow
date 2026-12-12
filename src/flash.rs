@@ -62,9 +62,18 @@ pub struct FlashArgs {
 /// pkgshare, the Mac app bundle, the Mac package and the Windows archive.
 pub fn bundled_dir() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
-    let bin = exe.parent()?;
+    bundled_dir_from(exe.parent()?)
+}
+
+fn bundled_dir_from(bin: &Path) -> Option<PathBuf> {
     [
         "../share/broglow/firmware/esp32-c3-supermini",
+        // Homebrew's pkgshare includes the formula name, including any @VERSION.
+        concat!(
+            "../share/broglow@",
+            env!("CARGO_PKG_VERSION"),
+            "/firmware/esp32-c3-supermini"
+        ),
         "../Resources/firmware/esp32-c3-supermini",
         "../firmware/esp32-c3-supermini",
         "firmware/esp32-c3-supermini",
@@ -519,6 +528,32 @@ mod tests {
             };
             std::fs::write(dir.join(name), data).unwrap();
         }
+    }
+
+    #[test]
+    fn homebrew_finds_only_complete_images_for_this_formula() {
+        let keg = tempfile::tempdir().unwrap();
+        let bin = keg.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let images = |formula: &str| {
+            let dir = bin
+                .join("../share")
+                .join(formula)
+                .join("firmware/esp32-c3-supermini");
+            std::fs::create_dir_all(&dir).unwrap();
+            write_images(&dir, "1.2.3");
+            dir
+        };
+        images("broglow@0.0.0");
+        assert!(bundled_dir_from(&bin).is_none());
+
+        let pinned = images(&format!("broglow@{}", env!("CARGO_PKG_VERSION")));
+        assert_eq!(bundled_dir_from(&bin).as_ref(), Some(&pinned));
+        std::fs::remove_file(pinned.join("partitions.bin")).unwrap();
+        assert!(bundled_dir_from(&bin).is_none());
+
+        let latest = images("broglow");
+        assert_eq!(bundled_dir_from(&bin), Some(latest));
     }
 
     #[test]

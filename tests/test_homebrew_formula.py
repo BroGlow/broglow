@@ -41,7 +41,9 @@ def test_formula_selects_architecture_archives_and_explains_setup(
             rf'on_{architecture} do\s+url "{re.escape(url)}"\s+sha256 "{digest}"', text
         ), architecture
     assert 'bin.install "bin/broglow"' in text
-    assert "broglow install" in text
+    assert 'pkgshare.install "firmware"' in text
+    assert '"#{opt_bin}/broglow" install' in text
+    assert '"#{opt_bin}/broglow" flash' in text
 
 
 def test_formula_rejects_a_checksum_for_another_archive(checksums: Path) -> None:

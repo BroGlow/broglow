@@ -211,10 +211,11 @@ installable as a keg-only alternate (`brew install broglow/tap/broglow@1.0.0`).
 
 [`scripts/homebrew-formula.py`](scripts/homebrew-formula.py) renders both
 formulae from the release's `broglow-vVERSION-*-apple-darwin.tar.gz.sha256` files
-(the Apple Silicon and Intel archives under `on_macos`/`on_arm`/`on_intel`,
-`bin/broglow`, firmware and manuals under `share/broglow`, and a caveat that
-`broglow install` must run once and after upgrades). `tests/test_homebrew_formula.py`
-checks the rendering in CI.
+for Apple Silicon and Intel. Both install `bin/broglow` and put firmware under
+`pkgshare`, which resolves to `share/broglow` or `share/broglow@VERSION` inside
+the keg. Keep both paths in sync with `src/flash.rs`. The setup and flash commands
+in the caveats use `opt_bin` to select the correct binary even when another version
+comes first on `PATH`. CI checks the rendering in `tests/test_homebrew_formula.py`.
 
 The **Homebrew tap** workflow (`.github/workflows/homebrew-tap.yaml`) runs when
 a release is published, or by hand: **Actions → Homebrew tap → Run workflow**

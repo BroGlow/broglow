@@ -253,6 +253,11 @@ Options: `--port PATH` for a specific device, `--firmware DIR` for images elsewh
 `--force` to rewrite the same version or a board without BroGlow firmware, and `--yes`
 to skip the prompt. A lamp that already reports the bundled version is left alone.
 
+With a versioned Homebrew formula, the firmware lives inside that version's
+directory. If a pinned release cannot find its images, use `--firmware DIR`.
+For example, the directory for `broglow@1.5.2` is
+`$(brew --prefix broglow@1.5.2)/share/broglow@1.5.2/firmware/esp32-c3-supermini`.
+
 From a source checkout, `uv run --frozen flash` builds and uploads with PlatformIO
 instead.
 

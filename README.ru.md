@@ -90,8 +90,8 @@ brew install broglow/tap/broglow
 broglow install
 ```
 
-Чтобы установить конкретный релиз, используйте `broglow/tap/broglow@ВЕРСИЯ`, например
-`brew install broglow/tap/broglow@1.0.0`; brew подскажет, как поставить его первым в `PATH`.
+Чтобы [установить конкретную версию](site/guide/ru/installation.md#homebrew),
+используйте `broglow/tap/broglow@ВЕРСИЯ` и укажите полный путь к её исполняемому файлу.
 
 Пакет для Mac из Releases, Windows, Linux и сборка из исходников описаны в
 [других способах установки](site/guide/ru/alternatives.md). Установка приложения

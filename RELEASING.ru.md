@@ -231,11 +231,13 @@ Mac из отдельного репозитория GitHub `broglow/homebrew-ta
 доступным как keg-only альтернативу (`brew install broglow/tap/broglow@1.0.0`).
 
 [`scripts/homebrew-formula.py`](scripts/homebrew-formula.py) формирует
-обе формулы из файлов `broglow-vVERSION-*-apple-darwin.tar.gz.sha256` релиза (архивы
-для Apple Silicon и Intel в блоках `on_macos`/`on_arm`/`on_intel`, `bin/broglow`,
-прошивка и руководства в `share/broglow`, и предупреждение, что `broglow install`
-нужно выполнить один раз и после каждого обновления). `tests/test_homebrew_formula.py`
-проверяет формирование в CI.
+обе формулы из файлов `broglow-vVERSION-*-apple-darwin.tar.gz.sha256` релиза
+для Apple Silicon и Intel. Обе устанавливают `bin/broglow` и помещают прошивку
+в `pkgshare` — `share/broglow` или `share/broglow@VERSION` внутри каталога версии.
+При изменении путей обновите и `src/flash.rs`. Команды настройки и прошивки
+в подсказках используют `opt_bin`, чтобы выбрать нужный исполняемый файл,
+даже если в `PATH` первой стоит другая версия. В CI генерацию проверяет
+`tests/test_homebrew_formula.py`.
 
 Workflow **Homebrew tap** (`.github/workflows/homebrew-tap.yaml`) запускается
 при публикации релиза или вручную: **Actions → Homebrew tap → Run workflow** с

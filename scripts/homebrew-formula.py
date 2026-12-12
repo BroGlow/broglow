@@ -40,12 +40,13 @@ class {class_name} < Formula
 
   def caveats
     <<~EOS
-      Finish setup once (registers the coding-agent hooks, installs
-      ~/Applications/BroGlow.app and starts it at login); repeat after upgrades:
-        broglow install
-      Update a lamp over USB with `broglow flash` or the app's Lamp details.
+      Run this after installing or upgrading to configure detected agents,
+      install ~/Applications/BroGlow.app and start it at login.
+        "#{{opt_bin}}/broglow" install
+      To update a lamp over USB, use Lamp details or this command.
+        "#{{opt_bin}}/broglow" flash
       Firmware images: #{{pkgshare}}/firmware
-      Manual: https://broglow.github.io/broglow/docs/
+      Manual: https://broglow.mahenzon.ru/docs/installation/
     EOS
   end
 

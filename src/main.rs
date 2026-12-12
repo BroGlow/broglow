@@ -233,7 +233,7 @@ fn register_hooks() -> anyhow::Result<Vec<&'static str>> {
         agents.push("Claude Code");
     }
 
-    // 3. Set up every detected non-Claude harness (opencode, Codex, Copilot).
+    // 3. Set up every detected non-Claude harness, including hook-free T3 Code.
     //    Best-effort and detection-gated per adapter: a failure never breaks
     //    Claude hook registration, and machines without those agents see
     //    nothing. Sits in register_hooks (not install_hooks) so both first-run
@@ -302,12 +302,10 @@ fn install_hooks() -> anyhow::Result<()> {
     install_autostart()?;
 
     println!("\nInstallation complete!");
-    match agents.as_slice() {
-        [] => println!(
-            "No coding agent was detected; install Claude Code, opencode, Codex or Copilot and run `broglow install` again."
-        ),
-        [one] => println!("Hooks are active for {one}."),
-        [init @ .., last] => println!("Hooks are active for {} and {last}.", init.join(", ")),
+    if agents.is_empty() {
+        println!("No coding agent detected. Run `broglow install` again after installing one.");
+    } else {
+        println!("Configured BroGlow for {}.", agents.join(", "));
     }
     println!(
         "The tray icon is running and starts at login; its Settings view checks for app updates."
