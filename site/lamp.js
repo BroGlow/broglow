@@ -22,7 +22,6 @@ if (viewer) {
   let frame;
   let visible = false;
   let arActive = false;
-  window.addEventListener("broglow:ar-active", event => { arActive = event.detail?.active === true; });
 
   function setState(state) {
     viewer.inert = state !== 'modelReady';
@@ -74,7 +73,7 @@ if (viewer) {
 
   // The section stays in normal document flow; only the product responds to its position.
   function updateScroll() {
-    if (arActive) return;
+    frame = undefined;
     const rect = demo.getBoundingClientRect();
     if (manualTop !== null && Math.abs(manualTop - rect.top) < 1) return;
     manualTop = null;
@@ -105,20 +104,34 @@ if (viewer) {
     setOrbit(`${values[0]}deg ${values[1]}deg ${values[2]}%`);
   }
 
-  function tick() {
-    frame = undefined;
-    if (!visible) return;
-    updateScroll();
-    frame = requestAnimationFrame(tick);
+  function scheduleScroll() {
+    if (!visible || arActive) {
+      if (frame !== undefined) cancelAnimationFrame(frame);
+      frame = undefined;
+    } else if (frame === undefined) {
+      frame = requestAnimationFrame(updateScroll);
+    }
   }
 
   if (demo && steps.length) {
     const observer = new IntersectionObserver(entries => {
-      visible = entries[0].isIntersecting;
-      if (visible && frame === undefined) frame = requestAnimationFrame(tick);
-      else if (!visible && frame !== undefined) { cancelAnimationFrame(frame); frame = undefined; }
+      visible = entries[entries.length - 1].isIntersecting;
+      scheduleScroll();
     });
     observer.observe(demo);
+    window.addEventListener("scroll", scheduleScroll, { passive: true });
+    window.addEventListener("resize", scheduleScroll);
+    window.addEventListener("broglow:language", scheduleScroll);
+    window.addEventListener("broglow:ar-active", event => {
+      arActive = event.detail?.active === true;
+      scheduleScroll();
+    });
+    // The preview above the lamp can move it without a scroll or window resize.
+    if (typeof ResizeObserver !== "undefined") {
+      const layout = new ResizeObserver(scheduleScroll);
+      layout.observe(document.body);
+      layout.observe(demo);
+    }
     for (const control of controls) {
       control.addEventListener("click", () => {
         manualTop = demo.getBoundingClientRect().top;
@@ -144,6 +157,7 @@ if (viewer) {
   function respectMotionPreference() {
     viewer.interpolationDecay = reducedMotion.matches ? 0 : 100;
     if (reducedMotion.matches) viewer.removeAttribute("auto-rotate");
+    else scheduleScroll();
   }
   respectMotionPreference();
   reducedMotion.addEventListener("change", respectMotionPreference);

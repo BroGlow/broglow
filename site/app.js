@@ -171,19 +171,31 @@
   });
   window.addEventListener('broglow:model-ready',() => {modelFailed = false;$('#lamp-fallback').hidden = true;renderModel();});
   window.addEventListener('broglow:model-error',() => {modelFailed = true;$('#lamp-fallback').hidden = false;renderModel();});
-  const install = 'brew install broglow/tap/broglow\nbroglow install';
+  const install = $('.install-box code').textContent.trim();
   function renderCopy() {
-    if (copyState === 'done') {$('#copy-status').textContent = text('copy.done','Copied ✓');$('#copy-install').textContent = text('copy.done','Copied ✓');}
-    if (copyState === 'manual') $('#copy-status').textContent = text('copy.manual','Press ⌘C or Ctrl+C.');
+    if (!copyState) return;
+    const copied = text('copy.done','Copied ✓');
+    $('#copy-install').textContent = copyState === 'done' ? copied : text('copy.button','Copy commands');
+    $('#copy-status').textContent = copyState === 'done' ? copied : text('copy.manual','Press ⌘C or Ctrl+C.');
     $('#install-fallback')?.setAttribute('aria-label',text('copy.fallbackLabel','Installation commands to copy'));
   }
   $('#copy-install').addEventListener('click',async () => {
-    try {await navigator.clipboard.writeText(install);copyState = 'done';}
-    catch {
+    try {
+      await navigator.clipboard.writeText(install);
+      $('#install-fallback')?.remove();
+      copyState = 'done';
+    } catch {
       copyState = 'manual';
       let fallback = $('#install-fallback');
-      if (!fallback) {fallback = document.createElement('textarea');fallback.id = 'install-fallback';fallback.readOnly = true;$('.install-box').append(fallback);}
-      fallback.value = install;fallback.focus();fallback.select();
+      if (!fallback) {
+        fallback = document.createElement('textarea');
+        fallback.id = 'install-fallback';
+        fallback.readOnly = true;
+        $('.install-box').append(fallback);
+      }
+      fallback.value = install;
+      fallback.focus();
+      fallback.select();
     }
     renderCopy();
   });

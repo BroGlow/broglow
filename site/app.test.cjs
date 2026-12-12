@@ -36,6 +36,7 @@ function preview(now = new Date()) {
     node.focus = () => { nodes.set('focused', node); };
     node.select = () => { node.selected = true; };
     node.append = child => { nodes.set(`#${child.id}`, child); };
+    node.remove = () => nodes.delete(`#${node.id}`);
     return node;
   }
   const $ = selector => {
@@ -47,19 +48,21 @@ function preview(now = new Date()) {
   const browser = new EventTarget();
   browser.BroGlowPresentation = require('../assets/popover/presentation.js');
   const body = element();
+  $('.install-box code').textContent = 'brew install broglow/tap/broglow\nbroglow install';
+  const clipboard = {writeText:async value => { nodes.set('clipboard', value); }};
   const stateEvents = [];
   browser.addEventListener('broglow:app-state', event => stateEvents.push(event.detail.signal));
   vm.runInNewContext(source, {
     document: {body, querySelector:selector => selector === '#install-fallback' ? nodes.get(selector) : $(selector),
       querySelectorAll:selector => selector === '[data-hero-state]' ? buttons : photos, createElement:() => element()},
     window:browser,
-    navigator:{clipboard:{writeText:async value => { nodes.set('clipboard', value); }}},
+    navigator:{clipboard},
     CustomEvent:class extends DetailEvent { constructor(type, options) { super(type,options.detail); } },
     clearTimeout:() => {}, setTimeout:() => 1,
     Date:ClockDate,
     setInterval:(callback,delay) => { intervals.push({callback,delay}); return intervals.length; },
   });
-  return { $, body, browser, stateEvents, nodes,
+  return { $, body, browser, stateEvents, nodes, clipboard,
     clock:{intervals,formats:clockFormats,setTime:date => { clockTime = date.getTime(); }},
     click:selector => $(selector).dispatchEvent(new Event('click')),
     state:signal => buttons.find(button => button.dataset.heroState === signal).dispatchEvent(new Event('click')),
@@ -167,6 +170,29 @@ test('tray close, reopen and app hide report panel visibility without resetting 
   assert.equal(demo.$('#session-panel').inert, true);
   assert.deepEqual(visibility, [false, true, false]);
   assert.deepEqual(demo.stateEvents, ['red']);
+});
+
+test('copy feedback follows clipboard permissions across retries', async () => {
+  const demo = preview();
+  const commands = demo.$('.install-box code').textContent;
+  const copy = async () => {
+    demo.click('#copy-install');
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  await copy();
+  assert.equal(demo.nodes.get('clipboard'), commands);
+  const write = demo.clipboard.writeText;
+  demo.clipboard.writeText = async () => { throw new Error('denied'); };
+  await copy();
+  assert.equal(demo.$('#copy-install').textContent, 'Copy commands');
+  assert.equal(demo.$('#copy-status').textContent, 'Press ⌘C or Ctrl+C.');
+  const fallback = demo.nodes.get('#install-fallback');
+  assert.equal(fallback.value, commands);
+  assert.ok(fallback.selected && fallback.readOnly);
+  demo.clipboard.writeText = write;
+  await copy();
+  assert.equal(demo.nodes.has('#install-fallback'), false);
+  assert.equal(demo.$('#copy-status').textContent, 'Copied ✓');
 });
 
 test('language changes retain approval, focus, photo and model states, and copied commands', async () => {

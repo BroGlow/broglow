@@ -45,6 +45,8 @@ function preview({ reducedMotion = false, importError = false, interactive = fal
   const frames = new Map();
   let frameID = 0;
   let intersection;
+  let resize;
+  let visible = false;
   const viewer = new EventTarget();
   viewer.dataset = {};
   viewer.getBoundingClientRect = () => ({ top: sectionTop + 120, height: 320 });
@@ -76,6 +78,10 @@ function preview({ reducedMotion = false, importError = false, interactive = fal
       constructor(callback) { intersection = callback; }
       observe(target) { assert.equal(target, demo); }
     },
+    ResizeObserver: class {
+      constructor(callback) { resize = callback; }
+      observe(target) { assert.ok(target === demo || target === body); }
+    },
     requestAnimationFrame: callback => { frames.set(++frameID, callback); return frameID; },
     cancelAnimationFrame: id => frames.delete(id),
     window: browser,
@@ -90,14 +96,20 @@ function preview({ reducedMotion = false, importError = false, interactive = fal
 
   return {
     viewer, body, media, materials, controls, demo, steps, brightness, output, browser,
-    scroll(top) {
-      sectionTop = top;
-      if (!frames.size) intersection([{ isIntersecting: true }]);
+    flush() {
       const current = [...frames.values()];
       frames.clear();
       current.forEach(callback => callback());
     },
-    hide() { intersection([{ isIntersecting: false }]); },
+    scroll(top) {
+      sectionTop = top;
+      if (!visible) intersection([{ isIntersecting: true }]);
+      visible = true;
+      browser.dispatchEvent(new Event("scroll"));
+      this.flush();
+    },
+    reflow(top) { sectionTop = top; resize(); },
+    hide() { visible = false; intersection([{ isIntersecting: false }]); },
     pendingFrames: () => frames.size,
     send: (type, detail) => browser.dispatchEvent(new DetailEvent(type, detail)),
     load() {
@@ -194,6 +206,25 @@ test("normal-flow scroll changes the physical lens and interpolates model angles
   assert.equal(demo.pendingFrames(), 0, "offscreen demos do not run animation frames");
 });
 
+test("the visible lamp sleeps between changes and batches layout updates", () => {
+  const demo = preview({ interactive: true });
+  demo.load();
+  demo.scroll(400);
+  assert.equal(demo.pendingFrames(), 0, "an idle page needs no scroll loop");
+  demo.reflow(200);
+  demo.send("resize");
+  demo.send("scroll");
+  assert.equal(demo.pendingFrames(), 1);
+  demo.flush();
+  assert.equal(demo.viewer.dataset.signal, "yellow");
+  assert.equal(demo.pendingFrames(), 0);
+  demo.send("resize");
+  assert.equal(demo.pendingFrames(), 1);
+  demo.hide();
+  demo.send("scroll");
+  assert.equal(demo.pendingFrames(), 0);
+});
+
 test("scroll animation pauses during AR and resumes after returning to the page", () => {
   const demo = preview({ interactive: true });
   demo.load();
@@ -203,8 +234,9 @@ test("scroll animation pauses during AR and resumes after returning to the page"
   demo.scroll(40);
   assert.equal(demo.viewer.dataset.signal, "green");
   assert.equal(demo.viewer.cameraOrbit, orbit);
+  assert.equal(demo.pendingFrames(), 0);
   demo.send("broglow:ar-active", { active: false });
-  demo.scroll(40);
+  demo.flush();
   assert.equal(demo.viewer.dataset.signal, "red");
   assert.notEqual(demo.viewer.cameraOrbit, orbit);
 });
