@@ -82,6 +82,33 @@ fn codex_lifecycle_maps_onto_normalized_statuses() {
 }
 
 #[test]
+fn resuming_a_native_chat_replaces_the_old_terminal_before_approval() {
+    let home = temp_home();
+    let id = "same-native-chat";
+    run_codex_hook(&home, &ev("SessionStart", id)).success();
+    run_codex_hook(&home, &ev("SessionEnd", id)).success();
+    let mut state = read_state(&home);
+    state["sessions"][id]["terminal"] = json!({"owner_pid":99999999, "tty":"/dev/old"});
+    common::seed_state(&home, &state);
+
+    command(&home)
+        .env("TERM_SESSION_ID", "new-terminal")
+        .arg("codex-hook")
+        .write_stdin(
+            json!({"hook_event_name":"SessionStart", "session_id":id, "source":"resume"})
+                .to_string(),
+        )
+        .assert()
+        .success();
+    run_codex_hook(&home, &ev("UserPromptSubmit", id)).success();
+    run_codex_hook(&home, &ev("PermissionRequest", id)).success();
+    let row = session(&read_state(&home), id);
+    assert_eq!(row["status"], "needs_help");
+    assert_eq!(row["terminal"]["term_session_id"], "new-terminal");
+    assert_ne!(row["terminal"]["owner_pid"], 99999999);
+}
+
+#[test]
 fn native_resume_replaces_t3_provenance_even_on_suppressed_hooks() {
     let home = temp_home();
     let id = "native-resume";
@@ -129,6 +156,130 @@ fn native_resume_replaces_t3_provenance_even_on_suppressed_hooks() {
     let s = session(&read_state(&home), id);
     assert_eq!(s["status"], "needs_help");
     assert_eq!(s["t3_hosted"], false);
+}
+
+#[test]
+fn parallel_tools_only_clear_their_own_approvals() {
+    let home = temp_home();
+    let send = |event: &str, call: &str| {
+        let payload = json!({"session_id":"parallel", "turn_id":"turn", "hook_event_name":event,
+                             "tool_name":"Bash", "tool_use_id":call});
+        run_codex_hook(&home, &payload.to_string()).success();
+        session(&read_state(&home), "parallel")["status"].clone()
+    };
+    send("UserPromptSubmit", "");
+    send("PreToolUse", "running");
+    assert_eq!(send("PermissionRequest", "first"), "needs_help");
+    assert_eq!(send("PostToolUse", "running"), "needs_help");
+    send("PermissionRequest", "second");
+    assert_eq!(send("PostToolUse", "second"), "needs_help");
+    assert_eq!(send("PostToolUse", "first"), "active");
+    send("PermissionRequest", "interrupted");
+    assert_eq!(send("Interrupt", ""), "inactive");
+    assert_eq!(send("PostToolUse", "another"), "active");
+}
+
+#[test]
+fn delayed_approval_cannot_change_a_newer_turn() {
+    for saved in [true, false] {
+        let home = temp_home();
+        let path = home.path().join("rollout.jsonl");
+        let send = |event: &str, turn: &str| {
+            let mut payload = json!({"session_id":"chat", "turn_id":turn, "hook_event_name":event,
+                                     "tool_use_id":"tool"});
+            if saved {
+                payload["transcript_path"] = json!(path);
+            }
+            run_codex_hook(&home, &payload.to_string()).success();
+            session(&read_state(&home), "chat")["status"].clone()
+        };
+        for turn in ["old", "new"] {
+            if saved {
+                use std::io::Write;
+                let context = json!({"type":"turn_context","payload":{"turn_id":turn}});
+                writeln!(
+                    std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&path)
+                        .unwrap(),
+                    "{context}"
+                )
+                .unwrap();
+            }
+            send("UserPromptSubmit", turn);
+        }
+        assert_eq!(send("PermissionRequest", "old"), "active");
+        assert_eq!(send("PermissionRequest", "new"), "needs_help");
+        assert_eq!(send("PostToolUse", "old"), "needs_help");
+        assert_eq!(send("PostToolUse", "new"), "active");
+    }
+}
+
+#[test]
+fn delayed_approval_cannot_start_a_cursor_for_an_old_turn() {
+    let home = temp_home();
+    let path = home.path().join("rollout.jsonl");
+    let send = |event: &str, turn: &str| {
+        let payload = json!({"session_id":"chat", "transcript_path":path, "turn_id":turn,
+                             "hook_event_name":event, "tool_use_id":"tool"});
+        run_codex_hook(&home, &payload.to_string()).success();
+    };
+    send("UserPromptSubmit", "new");
+    std::fs::write(
+        &path,
+        "{\"type\":\"turn_context\",\"payload\":{\"turn_id\":\"old\"}}\n",
+    )
+    .unwrap();
+    send("PermissionRequest", "old");
+    let state = read_state(&home);
+    assert_eq!(session(&state, "chat")["status"], "active");
+    assert_ne!(state["codex_turns"]["chat"]["turn_id"], "old");
+    send("PermissionRequest", "new");
+    send("PostToolUse", "new");
+    assert_eq!(session(&read_state(&home), "chat")["status"], "active");
+}
+
+#[test]
+fn late_turn_context_preserves_the_current_approval() {
+    let home = temp_home();
+    let path = home.path().join("rollout.jsonl");
+    std::fs::write(&path, "").unwrap();
+    let send = |event: &str, call: &str, turn: &str| {
+        let payload = json!({"session_id":"chat", "transcript_path":path, "turn_id":turn,
+                             "hook_event_name":event, "tool_use_id":call});
+        run_codex_hook(&home, &payload.to_string()).success();
+        session(&read_state(&home), "chat")["status"].clone()
+    };
+    send("UserPromptSubmit", "", "");
+    assert_eq!(send("PermissionRequest", "quick", "current"), "needs_help");
+    assert_eq!(send("PostToolUse", "quick", "current"), "active");
+    // Both calls race the first confirmed context. Only one belongs to it.
+    assert_eq!(send("PermissionRequest", "delayed", "old"), "needs_help");
+    assert_eq!(
+        send("PermissionRequest", "pending", "current"),
+        "needs_help"
+    );
+    std::fs::write(
+        &path,
+        "{\"type\":\"turn_context\",\"payload\":{\"turn_id\":\"current\"}}\n",
+    )
+    .unwrap();
+    assert_eq!(send("PostToolUse", "other", "current"), "needs_help");
+    assert_eq!(send("PostToolUse", "pending", "current"), "active");
+    assert_eq!(send("PermissionRequest", "old", "old"), "active");
+    send("PermissionRequest", "pending", "current");
+    use std::io::Write;
+    writeln!(
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap(),
+        "{}",
+        json!({"type":"turn_context","payload":{"turn_id":"next"}})
+    )
+    .unwrap();
+    assert_eq!(send("PreToolUse", "other", "next"), "active");
 }
 
 #[test]

@@ -31,6 +31,102 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 use serde_json::Value;
 
+/// Prompt hooks can arrive before a rollout exists, or without one in a side chat.
+/// Only a prompt or a confirmed rollout boundary establishes the current turn.
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
+pub struct Approvals {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    turn_id: Option<String>,
+    // A hook can identify its own turn before the rollout confirms which
+    // turn is current. Keep that evidence separately for each tool call.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    calls: std::collections::BTreeMap<String, Option<String>>,
+}
+
+impl Approvals {
+    pub(crate) fn pending(&self) -> bool {
+        !self.calls.is_empty()
+    }
+
+    pub(crate) fn matches_call(&self, event: &Value) -> bool {
+        event["tool_use_id"]
+            .as_str()
+            .and_then(|call| self.calls.get(call))
+            .is_some_and(|turn| {
+                turn.as_deref()
+                    .zip(event["turn_id"].as_str())
+                    .is_none_or(|(a, b)| a == b)
+            })
+    }
+
+    fn confirm_turn(&mut self, turn: &str) -> bool {
+        let waiting = self.pending();
+        self.calls.retain(|_, owner| {
+            owner
+                .as_deref()
+                .or(self.turn_id.as_deref())
+                .is_none_or(|id| id == turn)
+        });
+        self.turn_id = Some(turn.to_owned());
+        waiting && !self.pending()
+    }
+
+    pub(crate) fn rejects(&self, event: &Value) -> bool {
+        matches!(
+            event["hook_event_name"].as_str(),
+            Some("PermissionRequest" | "PostToolUse" | "Stop" | "Interrupt" | "SessionEnd")
+        ) && self
+            .turn_id
+            .as_deref()
+            .zip(event["turn_id"].as_str())
+            .is_some_and(|(current, incoming)| current != incoming)
+    }
+}
+
+/// One tool finishing cannot resolve a different tool's permission request.
+/// Requests without a call ID keep the legacy resume behavior.
+pub(crate) fn track_approvals(
+    state: &mut crate::state::HookState,
+    id: &str,
+    event: &Value,
+) -> bool {
+    let call = event["tool_use_id"].as_str().filter(|s| !s.is_empty());
+    match (event["hook_event_name"].as_str(), call) {
+        (Some("PermissionRequest"), Some(call)) => {
+            let approvals = state.codex_approvals.entry(id.to_owned()).or_default();
+            let turn = event["turn_id"].as_str().map(str::to_owned);
+            approvals.calls.insert(call.to_owned(), turn);
+            true
+        }
+        (Some("PostToolUse"), Some(call)) => {
+            let Some(approvals) = state.codex_approvals.get_mut(id) else {
+                return false;
+            };
+            if !approvals.matches_call(event) {
+                return false;
+            }
+            approvals.calls.remove(call);
+            if !approvals.pending() && approvals.turn_id.is_none() {
+                state.codex_approvals.remove(id);
+            }
+            true
+        }
+        (Some("UserPromptSubmit"), _) => {
+            let Some(turn) = event["turn_id"].as_str().filter(|t| !t.is_empty()) else {
+                return state.codex_approvals.remove(id).is_some();
+            };
+            let approvals = state.codex_approvals.entry(id.to_owned()).or_default();
+            approvals.turn_id = Some(turn.to_owned());
+            approvals.calls.clear();
+            true
+        }
+        (Some("Stop" | "SessionEnd" | "Interrupt"), _) => {
+            state.codex_approvals.remove(id).is_some()
+        }
+        _ => false,
+    }
+}
+
 /// A foreground turn's incremental rollout cursor, independent of usage consent.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct MonitoredTurn {
@@ -215,6 +311,14 @@ pub(crate) fn reconcile_turns(state: &mut crate::state::HookState) -> bool {
                 {
                     pending.turn_id = turn.to_string();
                     pending.terminal = false;
+                    // A first context can lag behind its own permission hook.
+                    let approvals = state.codex_approvals.entry(id.clone()).or_default();
+                    if approvals.confirm_turn(turn)
+                        && session.status == Status::NeedsHelp
+                        && session.notification_type.is_none()
+                    {
+                        session.status = Status::Active;
+                    }
                     if let Some(question) = state.codex_questions.get_mut(id) {
                         if question.turn_id != turn {
                             question.superseded = true;
@@ -432,7 +536,13 @@ pub(crate) fn reconcile_questions(state: &mut crate::state::HookState) -> bool {
                     .as_deref()
                     .is_some_and(|n| n.starts_with("codex_question_async:"))
             {
-                session.status = Status::Active;
+                if !state
+                    .codex_approvals
+                    .get(id)
+                    .is_some_and(Approvals::pending)
+                {
+                    session.status = Status::Active;
+                }
                 session.notification_type = None;
             }
             changed = true;

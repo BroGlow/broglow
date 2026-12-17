@@ -58,6 +58,14 @@ fn update_state_with_lock(
         LoadedState::Unreadable => return Ok(()),
     };
     let changed = mutate(&mut state);
+    let approval_count = state.codex_approvals.len();
+    state.codex_approvals.retain(|id, _| {
+        state.sessions.get(id).is_some_and(|s| {
+            s.harness.as_deref() == Some("codex")
+                && matches!(s.status, Status::Active | Status::NeedsHelp)
+                && !s.is_capacity()
+        })
+    });
     let pruned = crate::state::prune_done_sessions(
         &mut state,
         Utc::now(),
@@ -81,6 +89,7 @@ fn update_state_with_lock(
         || pruned
         || state.codex_questions.len() != count
         || state.codex_turns.len() != turn_count
+        || state.codex_approvals.len() != approval_count
     {
         write_state_atomic(&state)?;
     }
@@ -639,13 +648,19 @@ fn ingest_event(v: &Value, terminal: Option<crate::state::TerminalInfo>) -> anyh
         };
         // A rollout can identify a desktop host after the first hook captured
         // stale terminal variables. Repair it even on suppressed working events.
-        let mut terminal_changed = side_changed
-            | if harness == "codex" {
-                crate::codex::reconcile_turns(state)
-                    | crate::codex::monitor_turn(state, &session_id, v)
-            } else {
-                false
-            };
+        let mut terminal_changed = side_changed;
+        if harness == "codex" {
+            terminal_changed |= crate::codex::reconcile_turns(state);
+            // Reject late hooks before they can establish a stale rollout cursor.
+            if state
+                .codex_approvals
+                .get(&session_id)
+                .is_some_and(|a| a.rejects(v))
+            {
+                return terminal_changed;
+            }
+            terminal_changed |= crate::codex::monitor_turn(state, &session_id, v);
+        }
         if let (Some(terminal), Some(s)) = (&terminal, state.sessions.get_mut(&session_id)) {
             if s.terminal.as_ref() != Some(terminal) {
                 s.terminal = Some(terminal.clone());
@@ -653,7 +668,13 @@ fn ingest_event(v: &Value, terminal: Option<crate::state::TerminalInfo>) -> anyh
             }
         }
         if let (Some(hosted), Some(existing)) = (t3_hosted, state.sessions.get_mut(&session_id)) {
-            if existing.t3_hosted != Some(hosted) {
+            // A native resume can reuse a session ID in a different terminal.
+            // Keeping the previous owner PID would reap this live chat as Done.
+            let new_host = harness == "codex"
+                && (v["hook_event_name"] == "SessionStart"
+                    || (v["hook_event_name"] == "UserPromptSubmit"
+                        && existing.status == Status::Done));
+            if new_host || existing.t3_hosted != Some(hosted) {
                 existing.terminal = terminal
                     .clone()
                     .or_else(|| Some(crate::terminal::capture()));
@@ -683,6 +704,12 @@ fn ingest_event(v: &Value, terminal: Option<crate::state::TerminalInfo>) -> anyh
                 v["turn_id"]
                     .as_str()
                     .is_some_and(|turn| turn != pending.turn_id)
+                    && !(pending.turn_id.is_empty()
+                        && v["hook_event_name"] == "PostToolUse"
+                        && state
+                            .codex_approvals
+                            .get(&session_id)
+                            .is_some_and(|a| a.matches_call(v)))
             })
         {
             return terminal_changed;
@@ -696,6 +723,7 @@ fn ingest_event(v: &Value, terminal: Option<crate::state::TerminalInfo>) -> anyh
                 .and_then(|s| s.notification_type.as_deref())
                 == notification_type.as_deref();
         if harness == "codex" {
+            terminal_changed |= crate::codex::track_approvals(state, &session_id, v);
             if let Some(pending) = state.codex_questions.get(&session_id) {
                 let turn = v["turn_id"].as_str();
                 if v["hook_event_name"] == "PreToolUse" && v["codex_question"].is_object() {
@@ -903,6 +931,17 @@ fn ingest_event(v: &Value, terminal: Option<crate::state::TerminalInfo>) -> anyh
             None
         };
 
+        let status = if harness == "codex"
+            && state
+                .codex_approvals
+                .get(&session_id)
+                .is_some_and(crate::codex::Approvals::pending)
+        {
+            Status::NeedsHelp
+        } else {
+            status
+        };
+
         // Capture the host terminal once, on first sighting (the `created`
         // event), and carry it forward afterward so chatty events don't each
         // spawn a `ps`. The captured owner PID is what lets the reader reap a
@@ -1009,8 +1048,7 @@ fn skipped_note_clears_only_for_explicit_prompt_in_its_chat() {
 /// - `PreToolUse` of `request_user_input` → `needs_input` until it completes;
 ///   `request_user_input_async` stays red until every question is resolved or
 ///   its originating turn has confirmed terminal evidence; raw Stop is insufficient.
-/// - `PostToolUse` → `resumed`: the first tool completion after an approval is
-///   what clears the red; a plain `working` deliberately would not.
+/// - `PostToolUse` → `resumed` once the matching approvals have completed.
 /// - `UserPromptSubmit` → `resumed`: the user typing is also them dealing
 ///   with a pending request (e.g. rejecting the tool and redirecting).
 /// - `Stop` → `idle`, except one-shot `codex exec` rollouts → `ended`.
@@ -1086,6 +1124,7 @@ pub fn run_codex_hook() -> anyhow::Result<()> {
         "hook_event_name": hook_event,
         "codex_background": background,
         "codex_side_chat": crate::codex::hook_starts_side_chat(&v),
+        "tool_use_id": field("tool_use_id"),
         "codex_unsaved": matches!(v.get("transcript_path"), Some(Value::Null))
             || v["transcript_path"] == "",
         "turn_id": field("turn_id"),

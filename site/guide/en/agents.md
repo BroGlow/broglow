@@ -158,8 +158,13 @@ added.
    **Needs help**. An unanswered async question
    [expires](sessions.md#question-expiry) once Codex confirms that its turn has ended.
    Automatic approval review stays **Working** if Codex records the
-   reviewer; otherwise permission requests show **Needs help**. Interrupting a turn
-   pauses it; ending the session removes it from live status.
+   reviewer. Otherwise permission requests show **Needs help**. When Codex
+   identifies each tool call, finishing one tool leaves other approvals pending.
+   Requests from an earlier turn cannot interrupt the current one when Codex
+   supplies the turn IDs. Interrupting a turn pauses it. Ending the session
+   removes it from live status.
+
+If you resume a CLI session in another terminal, BroGlow follows the new terminal.
 
 Manual `/side` chats show **Working** while they run and **Needs help** when they
 need your input, without changing the original chat's status. After the response,

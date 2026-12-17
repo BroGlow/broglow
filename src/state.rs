@@ -151,6 +151,9 @@ pub struct HookState {
     pub codex_questions: HashMap<String, crate::codex::PendingQuestion>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub codex_turns: HashMap<String, crate::codex::MonitoredTurn>,
+    /// Parallel tool calls can wait for separate approvals in the same chat.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub codex_approvals: HashMap<String, crate::codex::Approvals>,
     /// Ephemeral user forks (`/side`): later hooks omit their fork provenance.
     #[serde(default, skip_serializing_if = "HashSet::is_empty")]
     pub codex_side_chats: HashSet<String>,
@@ -348,16 +351,17 @@ pub fn prune_done_sessions(
 }
 
 pub fn clear_session(session_id: &str) -> anyhow::Result<()> {
-    clear_sessions_matching(|id, _| id == session_id)
+    clear_sessions(Some(session_id))
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
 pub fn clear_paused_sessions() -> anyhow::Result<()> {
     // Check under the state lock so a session that resumed since rendering survives.
-    clear_sessions_matching(|_, session| session.status == Status::Inactive)
+    clear_sessions(None)
 }
 
-fn clear_sessions_matching(matches: impl Fn(&str, &SessionStatus) -> bool) -> anyhow::Result<()> {
+/// None clears only paused sessions. An explicit ID may dismiss active work.
+fn clear_sessions(target: Option<&str>) -> anyhow::Result<()> {
     let path = state_file_path();
     if !path.exists() {
         return Ok(());
@@ -368,11 +372,15 @@ fn clear_sessions_matching(matches: impl Fn(&str, &SessionStatus) -> bool) -> an
         acquire_state_lock().ok_or_else(|| anyhow::anyhow!("Could not lock session state"))?;
     let content = std::fs::read_to_string(&path)?;
     let mut state: HookState = serde_json::from_str(&content)?;
+    // Recheck late Codex failures under the writer lock before discarding cursors.
+    let reconciled = target.is_none() && crate::codex::reconcile_rollouts(&mut state);
     let count = state.sessions.len();
     let removed: Vec<String> = state
         .sessions
         .iter()
-        .filter(|(id, session)| matches(id, session))
+        .filter(|(id, session)| {
+            target.map_or(session.status == Status::Inactive, |key| key == id.as_str())
+        })
         .map(|(id, _)| id.clone())
         .collect();
     for id in removed {
@@ -390,7 +398,10 @@ fn clear_sessions_matching(matches: impl Fn(&str, &SessionStatus) -> bool) -> an
     state
         .codex_turns
         .retain(|id, _| state.sessions.contains_key(id));
-    if state.sessions.len() == count && !pruned {
+    state
+        .codex_approvals
+        .retain(|id, _| state.sessions.contains_key(id));
+    if state.sessions.len() == count && !pruned && !reconciled {
         return Ok(());
     }
 
@@ -587,6 +598,11 @@ mod tests {
         std::fs::write(rollout.path(), &terminal).unwrap();
         assert_eq!(read_hook_state().sessions["s0"].status, Status::Inactive);
         std::fs::write(rollout.path(), terminal + "\n").unwrap();
+        // Clear paused can be the first reader after a late failure arrives.
+        clear_paused_sessions().unwrap();
+        assert!(read_hook_state().sessions["s0"].is_codex_capacity());
+        // Repeat via the ordinary refresh path.
+        write_state_atomic(&state).unwrap();
         let failed = read_hook_state();
         assert!(failed.sessions["s0"].is_codex_capacity());
         assert_eq!(failed.capacity_alert.as_ref().unwrap().id, "s0:turn");
