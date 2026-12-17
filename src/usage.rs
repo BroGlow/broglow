@@ -523,14 +523,16 @@ impl Tracker {
                 }
                 // Forks retain original turn/session metadata but rewrite outer
                 // timestamps. Scope identical counters to that verified origin.
-                let key = serde_json::json!([
+                let mut key = serde_json::json!([
                     context.session,
                     context.turn,
                     context.reset,
                     payload.get("info")
-                ])
-                .to_string();
-                if self.codex_seen.insert(key) {
+                ]);
+                // Rollout copies may reorder nested usage fields. Canonicalize
+                // only the deduplication key, preserving order in agent settings.
+                key.sort_all_objects();
+                if self.codex_seen.insert(key.to_string()) {
                     self.codex_tokens = self
                         .codex_tokens
                         .saturating_add(delta.input.saturating_add(delta.output));
@@ -1198,6 +1200,15 @@ mod tests {
         std::fs::write(&copy, &event).unwrap();
         t.scan_codex_file(copy.clone(), std::fs::metadata(&copy).unwrap().len());
         assert_eq!(t.snapshot(None).today_tokens, 110, "copied history");
+        let reordered = event.replace(
+            r#""input_tokens":100,"output_tokens":10,"total_tokens":110"#,
+            r#""total_tokens":110,"input_tokens":100,"output_tokens":10"#,
+        );
+        assert_ne!(event, reordered);
+        let archived = dir.path().join("archived.jsonl");
+        std::fs::write(&archived, reordered).unwrap();
+        t.scan_codex_file(archived.clone(), std::fs::metadata(archived).unwrap().len());
+        assert_eq!(t.snapshot(None).today_tokens, 110, "reordered copy");
         std::fs::write(&path, &event).unwrap();
         t.scan_codex_file(path.clone(), std::fs::metadata(&path).unwrap().len());
         assert_eq!(t.snapshot(None).today_tokens, 110, "truncated history");
