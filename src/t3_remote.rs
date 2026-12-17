@@ -19,6 +19,8 @@ use crate::state::{SessionStatus, Status, TerminalInfo};
 
 const INTERVAL: Duration = Duration::from_secs(10);
 const BUDGET: Duration = Duration::from_secs(30);
+// Per-poll network budget. Discover the full roster so rotation and unlink
+// detection still work when one home has more links than fit in a poll.
 const MAX_PEERS: usize = 8;
 const MAX_RESPONSE: u64 = 2 * 1024 * 1024;
 const MAX_ITEMS: usize = 16384;
@@ -92,16 +94,20 @@ fn poll() {
     let deadline = Instant::now() + BUDGET;
     let mut snapshots = Vec::new();
     let mut checked_parents = Vec::new();
+    let mut deferred = HashSet::new();
     let tracked = remote_tracking(&crate::state::state_file_path()).unwrap_or_default();
     if enabled() {
         let (mut peers, checked) = linked_peers(super::sources());
         checked_parents = checked;
         rotate_peers(&mut peers, &mut cache.peer_start);
-        let mut peer_count = 0;
-        for (source, link) in peers {
+        for (index, (source, link)) in peers.into_iter().enumerate() {
             let remote = link.source(&source);
-            let snapshot = if peer_count < MAX_PEERS && Instant::now() < deadline {
-                peer_count += 1;
+            if index >= MAX_PEERS || Instant::now() >= deadline {
+                // Skipping a peer gives us no new information about its sessions.
+                deferred.insert(remote.key);
+                continue;
+            }
+            snapshots.push(
                 read_peer(
                     &source,
                     &remote,
@@ -111,16 +117,10 @@ fn poll() {
                     tracked.get(&remote.key).map_or(&[], Vec::as_slice),
                 )
                 .unwrap_or_else(|_| Snapshot {
-                    source: remote.key.clone(),
+                    source: remote.key,
                     ..Default::default()
-                })
-            } else {
-                Snapshot {
-                    source: remote.key.clone(),
-                    ..Default::default()
-                }
-            };
-            snapshots.push(snapshot);
+                }),
+            );
         }
     }
     // A toggle, unlink, or expiration during a slow request must not resurrect it.
@@ -133,6 +133,7 @@ fn poll() {
                 still_linked.extend(links.into_iter().map(|link| link.source(&source).key));
             }
         }
+        deferred.retain(|key| still_linked.contains(key));
         snapshots.retain(|snapshot| readable.iter().any(|p| snapshot.source.starts_with(p)));
         checked_parents.retain(|p| readable.contains(p));
         for snapshot in &mut snapshots {
@@ -155,14 +156,14 @@ fn poll() {
         if disabled {
             snapshots.clear();
         }
-        let present: HashSet<String> = snapshots.iter().map(|s| s.source.clone()).collect();
+        deferred.extend(snapshots.iter().map(|s| s.source.clone()));
         let retired: HashSet<String> = state
             .t3_threads
             .values()
             .map(|tracking| &tracking.source)
             .filter(|source| {
                 is_remote_source(source)
-                    && !present.contains(*source)
+                    && (disabled || !deferred.contains(*source))
                     && (disabled || checked_parents.iter().any(|p| source.starts_with(p)))
             })
             .cloned()
@@ -275,9 +276,9 @@ fn links(source: &Source) -> Result<Vec<Link>> {
     }
     let mut statement = connection.prepare(
         "SELECT environment_id, secret_name, urls_json, expires_at FROM peer_environment_links
-         WHERE fenced = 1 ORDER BY environment_id LIMIT ?1",
+         WHERE fenced = 1 ORDER BY environment_id",
     )?;
-    let rows = statement.query_map([(MAX_PEERS + 1) as i64], |row| {
+    let rows = statement.query_map([], |row| {
         Ok((
             row.get::<_, String>(0)?,
             row.get::<_, String>(1)?,
@@ -286,9 +287,8 @@ fn links(source: &Source) -> Result<Vec<Link>> {
         ))
     })?;
     let mut links = Vec::new();
-    for (count, row) in rows.enumerate() {
+    for row in rows {
         let (environment, secret_name, urls, expires) = row?;
-        ensure!(count < MAX_PEERS, "too many T3 peer links");
         if !DateTime::parse_from_rfc3339(&expires).is_ok_and(|at| at > Utc::now()) {
             continue;
         }
@@ -1896,6 +1896,26 @@ mod tests {
         assert_eq!(peers.len(), 1);
         assert_eq!(peers[0].0.key, source.key);
         assert_eq!(checked.len(), 2);
+    }
+
+    #[test]
+    fn peer_discovery_keeps_links_beyond_one_poll_budget() {
+        let (_directory, source) = fixture();
+        let connection = Connection::open(source.data().join("statev2.sqlite")).unwrap();
+        connection.execute_batch("CREATE TABLE peer_environment_links(environment_id TEXT, secret_name TEXT, urls_json TEXT, expires_at TEXT, fenced INTEGER)").unwrap();
+        for i in 0..=MAX_PEERS {
+            connection.execute("INSERT INTO peer_environment_links VALUES (?1,'peer','[]','2999-01-01T00:00:00Z',1)",[format!("peer{i}")]).unwrap();
+        }
+        let (mut peers, checked) = linked_peers(vec![source]);
+        assert_eq!(checked.len(), 1);
+        assert_eq!(peers.len(), MAX_PEERS + 1);
+        let mut next = 0;
+        rotate_peers(&mut peers, &mut next);
+        let deferred = peers[MAX_PEERS].1.environment.clone();
+        rotate_peers(&mut peers, &mut next);
+        assert!(peers[..MAX_PEERS]
+            .iter()
+            .any(|(_, link)| link.environment == deferred));
     }
 
     #[test]

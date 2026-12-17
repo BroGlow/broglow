@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::state::{CapacityAlert, HookState, QuestionExpiry, SessionStatus, Status, TerminalInfo};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
+// Budget for expensive per-thread SQLite detail queries in one poll.
 const MAX_THREADS: usize = 2048;
 const MAX_NATIVE_SESSIONS: usize = 16384;
 const PREFIX: &str = "orchestration_v2_projection_";
@@ -41,6 +42,9 @@ pub struct Tracking {
     archived_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offline_at: Option<String>,
+    // On the local @providers record, the start of continuous observation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    online_since: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub provider_sessions: Vec<ProviderSession>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -157,6 +161,9 @@ struct Snapshot {
     settled_threads: HashSet<String>,
     archived_threads: HashMap<String, String>,
     deleted_threads: HashSet<String>,
+    unreadable_threads: HashSet<String>,
+    // On large local databases, skip this many lower-priority rows next time.
+    next_offset: usize,
     provider_sessions: Vec<ProviderSession>,
 }
 
@@ -272,21 +279,20 @@ fn poll_sources() {
         ]
         .map(|file| file_stamp(&source.data().join(file)))
         .to_vec();
-        if let Some(cached) = cache.sources.get(&source.key) {
-            if cached.stamp == stamp {
-                snapshots.push(cached.snapshot.clone());
-                continue;
-            }
+        let cached = cache.sources.get(&source.key);
+        let unchanged = cached.filter(|cached| cached.stamp == stamp);
+        if let Some(cached) = unchanged.filter(|c| c.snapshot.unreadable_threads.is_empty()) {
+            snapshots.push(cached.snapshot.clone());
+            continue;
         }
         // Missing, corrupt, busy and unknown schemas leave the last good state.
-        if let Ok(snapshot) = read_source(&source) {
+        let offset = cached.map_or(0, |c| c.snapshot.next_offset);
+        if let Ok(snapshot) = read_source_batch(&source, unchanged.map(|c| &c.snapshot), offset) {
             queried.push((source.key, stamp, snapshot.clone()));
             snapshots.push(snapshot);
         }
     }
-    if snapshots
-        .iter()
-        .all(|snapshot| snapshot.threads.is_empty() && snapshot.provider_sessions.is_empty())
+    if snapshots.iter().all(|snapshot| !snapshot.online)
         && !std::fs::read(crate::state::state_file_path())
             .ok()
             .and_then(|bytes| serde_json::from_slice::<HookState>(&bytes).ok())
@@ -307,7 +313,11 @@ fn poll_sources() {
     }
 }
 
-fn read_source(source: &Source) -> anyhow::Result<Snapshot> {
+fn read_source_batch(
+    source: &Source,
+    unchanged: Option<&Snapshot>,
+    offset: usize,
+) -> anyhow::Result<Snapshot> {
     let path = source.data().join("statev2.sqlite");
     let mut connection = Connection::open_with_flags(
         path,
@@ -315,12 +325,17 @@ fn read_source(source: &Source) -> anyhow::Result<Snapshot> {
     )?;
     connection.busy_timeout(Duration::ZERO)?;
     let transaction = connection.transaction()?;
-    let snapshot = read_snapshot(&transaction, source)?;
+    let snapshot = read_snapshot_batch(&transaction, source, unchanged, offset)?;
     transaction.rollback()?;
     Ok(snapshot)
 }
 
-fn read_snapshot(connection: &Connection, source: &Source) -> anyhow::Result<Snapshot> {
+fn read_snapshot_batch(
+    connection: &Connection,
+    source: &Source,
+    unchanged: Option<&Snapshot>,
+    offset: usize,
+) -> anyhow::Result<Snapshot> {
     let environment = std::fs::read_to_string(source.data().join("environment-id"))
         .ok()
         .map(|s| s.trim().to_owned())
@@ -382,10 +397,12 @@ fn read_snapshot(connection: &Connection, source: &Source) -> anyhow::Result<Sna
              OR EXISTS (SELECT 1 FROM json_each(t.payload_json, '$.pullRequests') pr
                    WHERE json_extract(pr.value, '$.watch') IS NOT NULL)
            )
-         ORDER BY t.updated_at DESC LIMIT ?1"
+         ORDER BY t.thread_id IN (SELECT thread_id FROM {PREFIX}runtime_requests WHERE status='pending') DESC,
+                  t.thread_id IN (SELECT thread_id FROM {PREFIX}runs WHERE status IN ('preparing','starting','running','waiting')) DESC,
+                  t.updated_at DESC, t.thread_id"
     );
     let mut statement = connection.prepare(&sql)?;
-    let rows = statement.query_map([(MAX_THREADS + 1) as i64], |row| {
+    let rows = statement.query_map([], |row| {
         Ok((
             row.get::<_, String>(0)?,
             row.get::<_, String>(1)?,
@@ -397,8 +414,15 @@ fn read_snapshot(connection: &Connection, source: &Source) -> anyhow::Result<Sna
             row.get::<_, bool>(7)?,
         ))
     })?;
-    for row in rows {
-        anyhow::ensure!(snapshot.threads.len() < MAX_THREADS, "too many T3 threads");
+    // An unchanged database only needs its outstanding rows. During continuous
+    // writes revisit the urgent half every poll and rotate the remaining slots.
+    // Preserve prior statuses for deferred IDs rather than marking them Done.
+    if let Some(previous) = unchanged {
+        snapshot.threads.clone_from(&previous.threads);
+    }
+    let mut budget = MAX_THREADS;
+    let priority = MAX_THREADS / 2;
+    for (index, row) in rows.enumerate() {
         let (
             thread_id,
             title,
@@ -409,6 +433,18 @@ fn read_snapshot(connection: &Connection, source: &Source) -> anyhow::Result<Sna
             snoozed_at,
             pending_guest,
         ) = row?;
+        let id = format!("{}{thread_id}", source.key);
+        if unchanged.is_some_and(|previous| !previous.unreadable_threads.contains(&id)) {
+            continue;
+        }
+        if budget == 0 || (unchanged.is_none() && (priority..priority + offset).contains(&index)) {
+            if budget == 0 && snapshot.next_offset == 0 {
+                snapshot.next_offset = index.saturating_sub(priority);
+            }
+            snapshot.unreadable_threads.insert(id);
+            continue;
+        }
+        budget -= 1;
         let facts = thread_facts(connection, &thread_id)?;
         let snoozed_until = facts.effective_snooze(
             snoozed_until.and_then(|until| until.parse().ok()),
@@ -430,7 +466,7 @@ fn read_snapshot(connection: &Connection, source: &Source) -> anyhow::Result<Sna
             ..Default::default()
         });
         snapshot.threads.push(Thread {
-            id: format!("{}{thread_id}", source.key),
+            id,
             activity: facts.activity(),
             latest_user_at: facts.latest_user_at.clone(),
             snoozed_until,
@@ -595,6 +631,7 @@ fn silent_run(alias: &str) -> String {
     )
 }
 
+// A single snapshot can run each detail query thousands of times. Reuse prepared statements.
 fn read_run(connection: &Connection, thread: &str, active: bool) -> rusqlite::Result<Option<Run>> {
     let condition = if active {
         "status IN ('preparing', 'starting', 'running', 'waiting')"
@@ -603,8 +640,7 @@ fn read_run(connection: &Connection, thread: &str, active: bool) -> rusqlite::Re
     };
     let silent = silent_run("r");
     connection
-        .query_row(
-            &format!(
+        .prepare_cached(&format!(
                 "WITH visible AS (
                     SELECT r.* FROM {PREFIX}runs r WHERE r.thread_id = ?1 AND NOT {silent}
                  ), executed AS (
@@ -622,7 +658,8 @@ fn read_run(connection: &Connection, thread: &str, active: bool) -> rusqlite::Re
                         COALESCE(json_extract(payload_json, '$.workStartedAt'), json_extract(payload_json, '$.startedAt'))
                  FROM visible WHERE {condition}
                  ORDER BY (run_id IN (SELECT run_id FROM limited)) DESC, ordinal DESC LIMIT 1"
-            ),
+            ))?
+        .query_row(
             [thread],
             |row| {
                 Ok(Run {
@@ -642,17 +679,15 @@ fn thread_facts(connection: &Connection, thread: &str) -> anyhow::Result<Facts> 
     let idle_prompt = idle_compaction_message("m");
     let latest = read_run(connection, thread, false)?;
     let active = read_run(connection, thread, true)?;
-    let latest_user_at = connection.query_row(
-        &format!("SELECT COALESCE(json_extract(payload_json, '$.createdAt'), updated_at)
+    let latest_user_at = connection.prepare_cached(&format!("SELECT COALESCE(json_extract(payload_json, '$.createdAt'), updated_at)
             FROM {PREFIX}messages WHERE thread_id=?1 AND role='user'
               AND json_extract(payload_json, '$.createdBy')='user'
-            ORDER BY julianday(COALESCE(json_extract(payload_json, '$.createdAt'), updated_at)) DESC LIMIT 1"),
+            ORDER BY julianday(COALESCE(json_extract(payload_json, '$.createdAt'), updated_at)) DESC LIMIT 1"))?.query_row(
         [thread], |row| row.get::<_, String>(0),
     ).optional()?.filter(|at| DateTime::parse_from_rfc3339(at).is_ok());
     // T3 keeps message-response questions pending across terminal turns. Only
     // explicit request closure, backed by an actual question item, is a skip.
-    let skipped = connection.query_row(
-        &format!("SELECT q.runtime_request_id, q.resolved_at FROM {PREFIX}runtime_requests q
+    let skipped = connection.prepare_cached(&format!("SELECT q.runtime_request_id, q.resolved_at FROM {PREFIX}runtime_requests q
             WHERE q.thread_id = ?1 AND q.kind = 'user_input' AND q.resolved_at IS NOT NULL
               AND json_extract(q.payload_json, '$.answers') IS NULL
               AND COALESCE(json_extract(q.payload_json, '$.responseCapability.type'), '') != 'not_resumable'
@@ -662,46 +697,41 @@ fn thread_facts(connection: &Connection, thread: &str) -> anyhow::Result<Facts> 
                    AND i.type='user_input_request' AND json_extract(i.payload_json, '$.requestId')=q.runtime_request_id
                    AND i.status IN ('waiting', 'completed', 'cancelled')
                    AND json_array_length(i.payload_json, '$.questions') > 0)
-            ORDER BY julianday(q.resolved_at) DESC, q.runtime_request_id DESC LIMIT 1"),
+            ORDER BY julianday(q.resolved_at) DESC, q.runtime_request_id DESC LIMIT 1"))?.query_row(
         [thread], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
     ).optional()?.filter(|(_, at)| DateTime::parse_from_rfc3339(at).is_ok());
     let failure = if let Some(run) = &latest {
-        connection.query_row(
-            &format!("SELECT json_extract(i.payload_json, '$.failure.class'), json_extract(i.payload_json, '$.failure.code')
+        connection.prepare_cached(&format!("SELECT json_extract(i.payload_json, '$.failure.class'), json_extract(i.payload_json, '$.failure.code')
                 FROM {PREFIX}turn_items i JOIN {PREFIX}runs r ON r.run_id=i.run_id
                 WHERE i.thread_id=?1 AND i.run_id=?2 AND i.node_id IS json_extract(r.payload_json, '$.rootNodeId')
                   AND i.type='error' AND i.status='failed'
-                ORDER BY i.ordinal DESC, julianday(i.updated_at) DESC, i.turn_item_id DESC LIMIT 1"),
+                ORDER BY i.ordinal DESC, julianday(i.updated_at) DESC, i.turn_item_id DESC LIMIT 1"))?.query_row(
             rusqlite::params![thread, run.id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
         ).optional()?
     } else {
         None
     };
     let request = connection
-        .query_row(
-            &format!(
-                "SELECT runtime_request_id, kind, status, created_at, resolved_at,
+        .prepare_cached(&format!(
+            "SELECT runtime_request_id, kind, status, created_at, resolved_at,
                         json_extract(payload_json, '$.responseCapability.type')
                  FROM {PREFIX}runtime_requests WHERE thread_id = ?1
                  ORDER BY (status = 'pending') DESC,
                           (status = 'pending' AND kind = 'user_input'), created_at DESC LIMIT 1"
-            ),
-            [thread],
-            |row| {
-                Ok(Request {
-                    id: row.get(0)?,
-                    kind: row.get(1)?,
-                    status: row.get(2)?,
-                    created: row.get(3)?,
-                    resolved: row.get(4)?,
-                    capability: row.get(5)?,
-                })
-            },
-        )
+        ))?
+        .query_row([thread], |row| {
+            Ok(Request {
+                id: row.get(0)?,
+                kind: row.get(1)?,
+                status: row.get(2)?,
+                created: row.get(3)?,
+                resolved: row.get(4)?,
+                capability: row.get(5)?,
+            })
+        })
         .optional()?;
     let card = connection
-        .query_row(
-            &format!(
+        .prepare_cached(&format!(
                 "SELECT i.turn_item_id, i.type, COALESCE(json_extract(i.payload_json, '$.startedAt'), i.updated_at)
                  FROM {PREFIX}turn_items i WHERE i.thread_id = ?1 AND i.node_id IS NOT NULL AND i.status = 'waiting'
                    AND ((i.type = 'secret_request' AND EXISTS (
@@ -712,49 +742,48 @@ fn thread_facts(connection: &Connection, thread: &str) -> anyhow::Result<Facts> 
                            AND json_extract(m.payload_json, '$.createdBy') = 'user'
                            AND julianday(m.updated_at) > julianday(COALESCE(json_extract(i.payload_json, '$.startedAt'), i.updated_at)))))
                  ORDER BY i.updated_at DESC LIMIT 1"
-            ),
+            ))?
+        .query_row(
             [thread],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
     let message = connection
-        .query_row(
-            &format!(
+        .prepare_cached(&format!(
                 "SELECT m.message_id, m.updated_at FROM {PREFIX}messages m
                  WHERE m.thread_id = ?1 AND NOT COALESCE({idle_prompt}, 0)
                    AND NOT EXISTS (SELECT 1 FROM {PREFIX}runs r WHERE r.run_id = m.run_id AND {silent})
                  ORDER BY m.updated_at DESC LIMIT 1"
-            ),
+            ))?
+        .query_row(
             [thread],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
     let item = connection
-        .query_row(
-            &format!(
+        .prepare_cached(&format!(
                 "SELECT i.turn_item_id, i.status, i.updated_at FROM {PREFIX}turn_items i
                  WHERE i.thread_id = ?1
                    AND NOT EXISTS (SELECT 1 FROM {PREFIX}runs r WHERE r.run_id = i.run_id AND {silent})
                  ORDER BY i.ordinal DESC LIMIT 1"
-            ),
+            ))?
+        .query_row(
             [thread],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
-    let watching_pull_request = connection.query_row(
-        &format!(
+    let watching_pull_request = connection.prepare_cached(&format!(
             "SELECT EXISTS(SELECT 1 FROM {PREFIX}threads t, json_each(t.payload_json, '$.pullRequests') pr
                  WHERE t.thread_id = ?1 AND json_extract(pr.value, '$.watch') IS NOT NULL
                    AND COALESCE(json_extract(pr.value, '$.source'), '') != 'stack-dismissed'
                    AND COALESCE(json_extract(pr.value, '$.snapshot.state'), '') != 'merged')"
-        ),
+        ))?.query_row(
         [thread],
         |row| row.get::<_, bool>(0),
     )?;
     let background = watching_pull_request || (latest.as_ref().is_some_and(|run| {
         matches!(run.status.as_str(), "completed" | "interrupted" | "failed" | "cancelled" | "waiting")
-    }) && connection.query_row(
-        &format!(
+    }) && connection.prepare_cached(&format!(
             "SELECT EXISTS(SELECT 1 FROM {PREFIX}provider_threads pt, json_each(pt.payload_json, '$.pendingBackgroundTasks') task
                      WHERE pt.thread_id = ?1
                        AND (pt.provider_thread_id = (SELECT active_provider_thread_id FROM {PREFIX}threads WHERE thread_id = ?1)
@@ -764,7 +793,7 @@ fn thread_facts(connection: &Connection, thread: &str) -> anyhow::Result<Facts> 
                      WHERE i.thread_id = ?1 AND i.status IN ('pending', 'running', 'waiting') AND COALESCE(r.status, '') != 'rolled_back'
                        AND NOT COALESCE({silent}, 0)
                        AND (i.type = 'subagent' OR (i.type = 'dynamic_tool' AND COALESCE(json_extract(i.payload_json, '$.input.persistent'), 0) != 1)))"
-        ),
+        ))?.query_row(
         [thread],
         |row| row.get::<_, bool>(0),
     )?);
@@ -928,7 +957,10 @@ fn apply_snapshots_at(state: &mut HookState, snapshots: &[Snapshot], now: DateTi
             })
             .map(|provider| provider.id.as_str())
             .collect();
-        if snapshot.threads.is_empty()
+        // Even an empty local database is a baseline for short first turns.
+        let local_online = snapshot.online && !remote::is_remote_source(&snapshot.source);
+        if !local_online
+            && snapshot.threads.is_empty()
             && snapshot.provider_sessions.is_empty()
             && !state
                 .t3_threads
@@ -938,8 +970,13 @@ fn apply_snapshots_at(state: &mut HookState, snapshots: &[Snapshot], now: DateTi
             continue;
         }
         let native_id = format!("{}@providers", snapshot.source);
+        let observed_since = state
+            .t3_threads
+            .get(&native_id)
+            .and_then(|t| t.online_since);
         let native = Tracking {
             source: snapshot.source.clone(),
+            online_since: local_online.then_some(observed_since.unwrap_or(now)),
             dismissed: true,
             offline_at: (!snapshot.online).then(|| {
                 state
@@ -980,6 +1017,9 @@ fn apply_snapshots_at(state: &mut HookState, snapshots: &[Snapshot], now: DateTi
             .and_then(|tracking| tracking.offline_at.clone());
         for (id, tracking) in &mut state.t3_threads {
             if tracking.source == snapshot.source && !ids.contains(id.as_str()) {
+                if snapshot.unreadable_threads.contains(id) {
+                    continue;
+                }
                 if let Some(at) = snapshot.archived_threads.get(id) {
                     if tracking.archived_at.as_ref() != Some(at) {
                         tracking.archived_at = Some(at.clone());
@@ -1091,6 +1131,7 @@ fn apply_snapshots_at(state: &mut HookState, snapshots: &[Snapshot], now: DateTi
                 },
                 archived_at: archived_at.map(str::to_owned),
                 offline_at: None,
+                online_since: None,
                 provider_sessions: Vec::new(),
                 question_skipped_id: thread
                     .question_expiry
@@ -1146,8 +1187,16 @@ fn apply_snapshots_at(state: &mut HookState, snapshots: &[Snapshot], now: DateTi
                     changed = true;
                 }
                 if let Some(event) = thread.capacity_alert.as_ref().filter(|event| {
+                    // A thread can start and fail between two source polls.
+                    // Do not turn initial history or offline failures into alerts.
+                    let live_failure = observed_since.is_some_and(|start| {
+                        event
+                            .occurred_at
+                            .parse::<DateTime<Utc>>()
+                            .is_ok_and(|at| at >= start && at <= now)
+                    });
                     !capacity_seen_while_snoozed
-                        && already_tracked
+                        && (already_tracked || live_failure)
                         && new_activity
                         && state.capacity_alert.as_ref().is_none_or(|old| {
                             old.id != event.id
@@ -1244,7 +1293,8 @@ pub fn hide_provider_sessions(state: &mut HookState) {
         match native.get(&(session.harness.as_deref().unwrap_or("claude"), id.as_str())) {
             None => true,
             Some(None) => false,
-            // A new native prompt after T3 exits belongs to the resumed CLI session.
+            Some(Some(_)) if session.t3_hosted == Some(true) => false,
+            // Only hooks without provenance need the offline timestamp fallback.
             Some(Some(cutoff)) => session
                 .last_updated
                 .parse::<DateTime<Utc>>()
@@ -1271,6 +1321,14 @@ mod tests {
 
     const AT: &str = "2026-11-06T10:00:00Z";
     const LATER: &str = "2026-11-06T10:01:00Z";
+
+    fn read_source(source: &Source) -> anyhow::Result<Snapshot> {
+        read_source_batch(source, None, 0)
+    }
+
+    fn read_snapshot(connection: &Connection, source: &Source) -> anyhow::Result<Snapshot> {
+        read_snapshot_batch(connection, source, None, 0)
+    }
 
     fn fixture() -> (tempfile::TempDir, Source, Connection) {
         let directory = tempfile::tempdir().unwrap();
@@ -1679,6 +1737,48 @@ mod tests {
         let retry = read_snapshot(&connection, &source).unwrap();
         apply_snapshots(&mut state, &[retry]);
         assert_eq!(state.sessions[&id].status, Status::Active);
+    }
+
+    #[test]
+    fn new_thread_can_fail_between_polls_without_replaying_initial_history() {
+        let (_directory, source, connection) = fixture();
+        let mut state = HookState::default();
+        connection
+            .execute("DELETE FROM orchestration_v2_projection_threads", [])
+            .unwrap();
+        let initial = read_snapshot(&connection, &source).unwrap();
+        apply_snapshots_at(&mut state, &[initial], AT.parse().unwrap());
+        add_thread(&connection, "fast", json!({}));
+        connection.execute(
+            r#"INSERT INTO orchestration_v2_projection_runs VALUES ('run','fast',1,'failed',?1,?1,'{"rootNodeId":"root"}')"#,
+            [LATER],
+        ).unwrap();
+        connection.execute(
+            r#"INSERT INTO orchestration_v2_projection_turn_items VALUES ('error','fast','run','root','error',1,'failed',?1,'{"failure":{"class":"provider_error","code":"serverOverloaded"}}')"#,
+            [LATER],
+        ).unwrap();
+        let snapshot = read_snapshot(&connection, &source).unwrap();
+        let now = LATER.parse().unwrap();
+        let mut cold = HookState::default();
+        apply_snapshots_at(&mut cold, std::slice::from_ref(&snapshot), now);
+        assert!(cold.capacity_alert.is_none());
+        let mut offline = state.clone();
+        apply_snapshots_at(
+            &mut offline,
+            &[Snapshot {
+                source: source.key.clone(),
+                ..Default::default()
+            }],
+            now,
+        );
+        apply_snapshots_at(&mut offline, std::slice::from_ref(&snapshot), now);
+        assert!(offline.capacity_alert.is_none());
+        apply_snapshots_at(&mut state, std::slice::from_ref(&snapshot), now);
+        assert_eq!(
+            state.capacity_alert.as_ref().unwrap().session_id,
+            format!("{}fast", source.key)
+        );
+        assert!(!apply_snapshots_at(&mut state, &[snapshot], now));
     }
 
     #[test]
@@ -2490,6 +2590,38 @@ mod tests {
     }
 
     #[test]
+    fn large_databases_keep_approvals_live_and_finish_the_backlog() {
+        let (_directory, source, connection) = fixture();
+        let transaction = connection.unchecked_transaction().unwrap();
+        for i in 0..MAX_THREADS {
+            add_thread(&transaction, &format!("old-{i}"), json!({}));
+        }
+        transaction.commit().unwrap();
+        connection.execute("UPDATE orchestration_v2_projection_threads SET updated_at=?1 WHERE thread_id != 'thread'", [LATER]).unwrap();
+        connection.execute("INSERT INTO orchestration_v2_projection_runtime_requests VALUES ('pending','thread','user_input','pending',?1,NULL,'{}')",[AT]).unwrap();
+        let first = read_snapshot(&connection, &source).unwrap();
+        assert_eq!(first.threads.len(), MAX_THREADS);
+        assert_eq!(first.threads[0].session.status, Status::NeedsHelp);
+        assert_eq!(first.unreadable_threads.len(), 1);
+        let complete =
+            read_snapshot_batch(&connection, &source, Some(&first), first.next_offset).unwrap();
+        assert!(complete.unreadable_threads.is_empty());
+        assert_eq!(complete.threads.len(), MAX_THREADS + 1);
+        let next = read_snapshot_batch(&connection, &source, None, first.next_offset).unwrap();
+        assert!(next
+            .threads
+            .iter()
+            .any(|t| first.unreadable_threads.contains(&t.id)));
+        let mut state = HookState::default();
+        apply_snapshots(&mut state, &[first, next]);
+        assert_eq!(state.sessions.len(), MAX_THREADS + 1);
+        assert!(state
+            .sessions
+            .values()
+            .all(|row| row.status != Status::Done));
+    }
+
+    #[test]
     fn offline_and_archived_sources_end_only_their_own_sessions() {
         let (_directory, source, connection) = fixture();
         add_run(&connection, "run", 1, "running", json!({}));
@@ -2542,6 +2674,14 @@ mod tests {
         native.last_updated = (offline_at.parse::<DateTime<Utc>>().unwrap()
             + chrono::Duration::seconds(1))
         .to_rfc3339();
+        native.t3_hosted = Some(true);
+        state.sessions.insert("native".into(), native.clone());
+        hide_provider_sessions(&mut state);
+        assert!(
+            !state.sessions.contains_key("native"),
+            "a late hosted hook is not a CLI resume"
+        );
+        native.t3_hosted = None;
         state.sessions.insert("native".into(), native);
         hide_provider_sessions(&mut state);
         assert!(

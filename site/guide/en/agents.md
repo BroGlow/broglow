@@ -76,6 +76,10 @@ directory; an explicit home selects only its `userdata` database. The older pre-
 database is not supported. BroGlow never changes T3 settings, installs hooks, or
 writes to its database.
 
+For large local histories, BroGlow reads up to 2,048 threads per database per poll.
+Pending requests and active runs come first. Other threads keep their last known
+status until BroGlow reaches them.
+
 1. Open T3 Code and send a prompt in a visible, unarchived thread.
 2. Check that the thread appears as **T3 Code** in BroGlow: **Working** during a turn,
    **Needs help** for a blocking approval or question, and **Paused** after a response
@@ -111,7 +115,9 @@ existing links that enforce linked-agent access limits and reuses their credenti
 for read-only MCP project/thread tools. A saved SSH connection in the desktop app
 alone does not create such a link. Create a read-only machine link in T3 first;
 BroGlow does not pair machines or start remote tasks. Polling runs in the background, so
-an unreachable machine does not block local updates. To turn this off, add this
+an unreachable machine does not block local updates. BroGlow rotates through the
+links, polling up to eight machines per round. A deferred poll keeps the
+last known status. To turn this off, add this
 field to your existing `~/.broglow/config.json` (or `$BROGLOW_HOME/config.json`),
 preserving the other fields:
 
