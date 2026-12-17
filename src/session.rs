@@ -334,6 +334,7 @@ pub fn load_all_sessions(hook_state: &HookState, grouped: bool) -> Vec<DisplaySe
         status_rank(&a.status)
             .cmp(&status_rank(&b.status))
             .then(b.last_updated.cmp(&a.last_updated))
+            .then(a.session_id.cmp(&b.session_id))
     });
 
     // Keep only the 5 most recent done sessions
@@ -560,6 +561,26 @@ mod tests {
             stored_session(Status::Inactive, "2026-01-01T08:00:00Z", None),
         );
         state
+    }
+
+    #[test]
+    fn simultaneous_completions_keep_the_same_five_sessions_in_id_order() {
+        let mut state = HookState::default();
+        for id in ["f", "b", "e", "d", "c", "a"] {
+            state.sessions.insert(
+                id.to_owned(),
+                stored_session(Status::Done, "2026-01-01T10:00:00Z", None),
+            );
+        }
+        for grouped in [false, true] {
+            let rows = super::load_all_sessions(&state, grouped);
+            assert_eq!(
+                rows.iter()
+                    .map(|s| s.session_id.as_str())
+                    .collect::<Vec<_>>(),
+                ["a", "b", "c", "d", "e"]
+            );
+        }
     }
 
     #[test]

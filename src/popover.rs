@@ -807,11 +807,13 @@ fn agg_str(agg: Aggregate) -> &'static str {
 /// The page's session rows: live sessions only, labelled over exactly those,
 /// so a stale done session never lengthens a live one's label.
 fn session_payloads(state: &HookState) -> Vec<SessionPayload<'_>> {
-    let live: Vec<(&String, &SessionStatus)> = state
+    let mut live: Vec<(&String, &SessionStatus)> = state
         .sessions
         .iter()
         .filter(|(_, s)| s.status != Status::Done)
         .collect();
+    // The page's stable sorts keep this order on status and timestamp ties.
+    live.sort_unstable_by_key(|(id, _)| *id);
     let labels = crate::session::project_labels(
         live.iter()
             .filter_map(|(_, s)| s.project_path.as_deref())
@@ -1138,6 +1140,15 @@ mod tests {
             .insert("old".into(), session(Status::Done, Some("/c/recco")));
         state.sessions.get_mut("b").unwrap().harness = Some("mystery".into());
         let payloads = serde_json::to_value(session_payloads(&state)).unwrap();
+        assert_eq!(
+            payloads
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| p["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["a", "b", "none"]
+        );
         let by_id = |id: &str| {
             payloads
                 .as_array()
