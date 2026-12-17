@@ -351,32 +351,33 @@ function renderLamp() {
 // Settings only: what the last update check found. Quiet by design.
 function renderUpdate(app) {
   const update = app.update || {};
+  const available = update.available === true && !update.error;
   // The title carries the news: the new version when there is one, else ours.
   let title = `BroGlow ${app.version || ''}`.trim(), hint;
   if (update.upgrading) {
     title = `Updating to ${update.latest}…`;
     hint = 'Via Homebrew; the app restarts by itself.';
   } else if (update.checking) hint = 'Checking for updates…';
-  else if (update.available) {
+  else if (update.error) hint = 'Could not reach GitHub; try again later.';
+  else if (available) {
     title = `Update available: BroGlow ${update.latest}`;
     hint = `You have ${app.version}.` + (update.homebrew ? '' : ' Download it from the release page.');
   } else if (update.latest) hint = 'You have the latest version.';
-  else if (update.error) hint = 'Could not reach GitHub; try again later.';
   else hint = 'Not checked yet.';
   document.getElementById('appversion').textContent = title;
   document.getElementById('updatehint').textContent = hint;
   const check = document.getElementById('checkupdates');
   check.dataset.cmd = 'check_updates';
   // With an update on the table the two buttons that matter are enough.
-  check.hidden = update.available === true;
+  check.hidden = available;
   check.disabled = update.checking === true || update.upgrading === true;
   check.textContent = update.checking ? 'Checking…' : 'Check for updates';
   const notes = document.getElementById('releasenotes');
   notes.dataset.cmd = 'open_release_notes';
-  notes.hidden = !update.available;
+  notes.hidden = !available;
   const upgrade = document.getElementById('upgradeapp');
   upgrade.dataset.cmd = 'upgrade_app';
-  upgrade.hidden = !(update.available && update.homebrew);
+  upgrade.hidden = !(available && update.homebrew);
   upgrade.disabled = update.upgrading === true;
   upgrade.textContent = update.upgrading ? 'Updating…' : 'Update via Homebrew';
 }

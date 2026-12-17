@@ -1649,6 +1649,12 @@ test('Settings shows the app version and a quiet update check with Homebrew only
   assert.equal(element('checkupdates').hidden, false, 'Up to date: the check button is back');
   assert.equal(element('appversion').textContent, 'BroGlow 1.1.0');
   assert.equal(element('updatehint').textContent, 'You have the latest version.');
+  refresh({ version: '1.1.0', update: { ...available, available: false, latest: '1.1.0', error: 'offline' } });
+  assert.equal(element('updatehint').textContent, 'Could not reach GitHub; try again later.');
+  assert.equal(element('checkupdates').disabled, false);
+  refresh({ version: '1.1.0', update: { ...available, error: 'offline' } });
+  assert.equal(element('checkupdates').hidden, false);
+  assert.equal(element('upgradeapp').hidden, true);
   const toggle = element('checkupdatesonstartup');
   toggle.checked = false;
   listeners.change({ target: toggle });
