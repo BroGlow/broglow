@@ -27,7 +27,7 @@ to dismiss it.
 
 BroGlow shows the title the agent itself keeps: Claude Code's saved title (the desktop
 app's automatic one or `/rename`), Codex's thread name, opencode's session title,
-and T3 Code's thread title.
+FreeHand's saved title and T3 Code's thread title.
 Claude, Codex and opencode fall back to the first ~50 characters of the first prompt
 until a title is available (Copilot sessions always use that prompt); a Claude Code
 session without a title gets a

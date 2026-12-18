@@ -472,6 +472,7 @@ for item in \
   "${CODEX_HOME:-$HOME/.codex}/hooks.json" \
   "$HOME/.config/opencode/plugins/broglow.js" \
   "${COPILOT_HOME:-$HOME/.copilot}/hooks/broglow.json" \
+  "${FREEHAND_HOME:-$HOME/.freehand}/config.json" \
   "$HOME/Library/LaunchAgents/io.github.broglow.menubar.plist"
 do
   if [ -f "$item" ]; then
@@ -657,12 +658,12 @@ Running `broglow` directly still opens the TUI, and **Quit** stays in the right-
 menu.
 
 Under each session title, an icon and a name show the session's agent (Claude, Codex,
-opencode, Copilot or T3 Code) before the project. A second glyph shows where it runs: a window
+opencode, Copilot, FreeHand or T3 Code) before the project. A second glyph shows where it runs: a window
 for the agent's desktop app, `>_` for a terminal, `</>` for an IDE. Hover it for the
 exact host, such as **Claude app**, **Ghostty** or **VS Code**. Turn off **Settings →
 Appearance → Show agent names** to keep only the icon; hover it to see the name. This
 saves `show_agent_names`. The TUI follows the same setting in its AGENT column, showing
-the name or a short tag (`cc` Claude, `cx` Codex, `oc` opencode, `co` Copilot, `t3` T3 Code), and
+the name or a short tag (`cc` Claude, `cx` Codex, `oc` opencode, `co` Copilot, `fh` FreeHand, `t3` T3 Code), and
 names the host in its HOST column (**app** for the agent's desktop app). The Linux tray
 menu shows the tag instead of the icon.
 
@@ -1076,6 +1077,10 @@ holds the previous app; keep it until BroGlow works again.
 
 `broglow uninstall` removes the login service, the app, BroGlow's hooks and
 `~/.broglow` (session state, logs and lamp settings, including saved lamp IDs).
+If a FreeHand profile is locked, BroGlow cleans up the other profiles, reports
+an incomplete uninstall and keeps the locked profile's installation record.
+Retry `broglow uninstall` once the lock is free. Keep the same `BROGLOW_HOME`.
+BroGlow remembers the locked profile even if `FREEHAND_HOME` is no longer set.
 If `BROGLOW_HOME` points elsewhere, uninstall leaves both directories intact.
 Review the custom directory before removing any files yourself. Uninstall also
 keeps `~/.cargo/bin/broglow`. Do not use it for routine troubleshooting. To remove

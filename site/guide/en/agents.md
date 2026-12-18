@@ -14,6 +14,7 @@ agent is connected is a status change in BroGlow's session list, not a lit lamp.
 | Codex | Adds hooks to `$CODEX_HOME/hooks.json` (default `~/.codex`). | [Trust them in `/hooks`](#codex-setup). |
 | opencode | Installs the plugin `~/.config/opencode/plugins/broglow.js`. | Restart running sessions. |
 | GitHub Copilot CLI | Writes `~/.copilot/hooks/broglow.json`. | Restart sessions open during installation. |
+| FreeHand | Adds two hooks to `$FREEHAND_HOME/config.json` (default `~/.freehand/config.json`). | On macOS or Linux, [open a new session](#freehand-setup) and send a prompt. |
 | T3 Code | Reads local v2 state and already linked machines; changes no T3 settings. | Open T3 Code 0.1 or newer; see [T3 Code](#t3-code-setup). |
 
 Installed an agent after BroGlow? Run `broglow install` again.
@@ -39,6 +40,7 @@ The popover groups these totals under one **Usage** heading, with each agent's n
 | Codex | Local Codex rollout records. | The latest limits observed in those records, when available; they can lag account usage. |
 | opencode | Completed assistant messages observed by the BroGlow plugin after tracking is enabled. | No subscription limits are inferred from tokens. |
 | GitHub Copilot CLI | Token usage is unavailable. | Unavailable. |
+| FreeHand | Token usage is unavailable. | Unavailable. |
 | T3 Code | No separate total; locally recorded usage remains in its Claude, Codex or opencode total. | No T3-specific limits are inferred. |
 
 Claude and Codex limits are independent: BroGlow labels each source and never adds
@@ -63,6 +65,52 @@ does not consume your Claude or Codex subscription allowance. After upgrading
 BroGlow, run `broglow install` to update the opencode plugin and restart opencode.
 BroGlow does not import opencode's historical usage; only messages observed after
 opt-in with the updated plugin are counted.
+
+<a name="freehand-setup"></a>
+
+## FreeHand
+
+On macOS or Linux, run `broglow install` with the same `FREEHAND_HOME` you use for
+[Microsoft FreeHand](https://github.com/microsoft/FreeHand). If `FREEHAND_HOME`
+or `BROGLOW_HOME` is relative, run setup from the directory where you normally
+start FreeHand. Hooks can then run inside any project. If several profiles
+share a settings file and start in different directories, use absolute paths.
+If the tray uses a custom `BROGLOW_HOME`, set it when starting FreeHand too.
+Without that variable the hook writes to `~/.broglow`.
+BroGlow tracks copies of the same conversation in different profiles separately.
+Opening a copy leaves the original profile's completed entry in Recent.
+
+Open a session and send a prompt. Opening a saved conversation in another window leaves the
+lamp unchanged. This also applies when you reopen a completed `freehand -p`
+run or restore an archived conversation. Rewinding history alone does not count
+as a completed turn. The next prompt resumes tracking.
+Switching chats with `/new`, `/resume` or `/fork` clears the previous CLI
+chat's paused signal. Switching chats or choosing **Clear paused** keeps
+working sessions visible. A delayed save alone cannot bring back a dismissed chat.
+
+BroGlow shows **Working** during a turn and **Paused** after a reply or interruption.
+A one-shot run finishes when its process exits, including a quick `-p --resume`
+that completes between refreshes. Sharing shell output with `!command` alone
+doesn't start a turn. FreeHand 0.1.4 and 0.1.5 have no
+prompt-start or approval hook. BroGlow checks for work on refresh, so short turns
+can go straight to **Paused**. Standalone FreeHand sessions do not trigger red approval alerts.
+
+When local T3 Code runs FreeHand over ACP, BroGlow shows one **T3 Code** row.
+T3 supplies the status, including any pending questions or approvals it reports.
+Before showing an unmatched FreeHand row, BroGlow waits for a successful T3
+scan that started at least two seconds after the hosted update. If the T3
+database is busy, BroGlow retries. Browsing the conversation in the CLI keeps the T3
+row. When both clients are open, BroGlow checks which client holds the turn
+lock. A turn started directly in the CLI appears as **FreeHand**.
+
+BroGlow registers only `on_session_start` and `post_turn`. It reads session metadata,
+checks file sizes and modification times, and tests the turn lock.
+It never reads the journal, message list, workbench contents, prompts or shell commands.
+Setup preserves connection order, numeric provider settings and hook timeouts.
+After an upgrade, `broglow install` updates the executable path in existing
+BroGlow hooks across registered FreeHand profiles. Uninstall uses the
+saved paths to remove BroGlow's entries, including the original target of a
+replaced settings symlink. It keeps other hooks.
 
 <a name="t3-code-setup"></a>
 
@@ -97,13 +145,13 @@ Titles and projects come from T3 itself; a thread's worktree takes precedence ov
 its project directory. Archived or deleted threads/projects and hidden subagents or
 side chats do not affect the lamp. Pending background work keeps a parent working;
 automatic idle compaction does not wake a dismissed thread. Local provider-session
-references suppress duplicate Claude/Codex/opencode rows after T3 uses the provider
+references suppress duplicate Claude, Codex, opencode and FreeHand rows after T3 uses the provider
 thread. Locally, importing or opening existing history alone does not hide its native row
 or count as live T3 work. Continuing the conversation through T3 makes it a T3
 session. When the local T3 server
 exits, its threads leave live status.
 
-Claude/Codex hooks identify native CLI resumes separately. OpenCode's shared SDK
+Claude, Codex and FreeHand hooks identify native CLI resumes separately. OpenCode's shared SDK
 server exposes no equivalent provenance: a native resume can remain represented
 by its T3 row while that T3 server is running.
 

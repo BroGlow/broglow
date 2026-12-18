@@ -28,6 +28,7 @@ pub fn sandboxed_process(home: &TempDir) -> std::process::Command {
         .env_remove("BROGLOW_HOME")
         .env("CODEX_HOME", codex_home(home))
         .env("COPILOT_HOME", home.path().join(".copilot"))
+        .env("FREEHAND_HOME", home.path().join(".freehand"))
         .env("T3CODE_HOME", home.path().join(".t3"))
         .env_remove("T3CODE_THREAD_ID")
         .env_remove("T3_ACP_MCP_NODE")

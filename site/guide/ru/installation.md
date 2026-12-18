@@ -19,8 +19,9 @@ broglow install
 ```
 
 Обязательная команда `broglow install` устанавливает приложение в строке меню
-и включает его запуск при входе. Для обнаруженных Claude Code, Codex и GitHub
-Copilot CLI она регистрирует хуки, а для opencode устанавливает плагин.
+и включает его запуск при входе. Для обнаруженных Claude Code, Codex, GitHub
+Copilot CLI и [FreeHand](agents.md#freehand-setup) (macOS и Linux) она регистрирует
+хуки, а для opencode устанавливает плагин.
 В Codex [проверьте хуки](agents.md#codex-setup). [T3 Code](agents.md#t3-code-setup)
 подключается автоматически без хуков. Нет Homebrew или у вас Windows либо Linux?
 См. [Другие способы установки](alternatives.md).

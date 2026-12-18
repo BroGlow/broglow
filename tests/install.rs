@@ -109,6 +109,49 @@ fn install_without_claude_code_creates_no_claude_dir() {
 }
 
 #[test]
+fn freehand_install_is_detected_and_reversible_in_a_custom_home() {
+    let home = TempDir::new().unwrap();
+    let root = home.path().join("custom freehand");
+    let path = root.join("config.json");
+    let run = |subcommand| {
+        installer(&home)
+            .env("FREEHAND_HOME", &root)
+            .arg(subcommand)
+            .assert()
+            .success();
+    };
+    run("install");
+    assert!(!root.exists());
+    std::fs::create_dir(&root).unwrap();
+    let original = json!({"hooks":{"post_turn":"notify","pre_bash":["policy"]}});
+    std::fs::write(&path, original.to_string()).unwrap();
+    run("install");
+    run("install");
+    let read = || serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap()).unwrap();
+    let settings = read();
+    assert_eq!(
+        settings["hooks"]["on_session_start"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(settings["hooks"]["post_turn"].as_array().unwrap().len(), 2);
+    assert_eq!(settings["hooks"]["post_turn"][0], "notify");
+    assert_eq!(settings["hooks"]["pre_bash"], original["hooks"]["pre_bash"]);
+    assert!(!home.path().join(".freehand").exists());
+    let lock = std::fs::File::open(root.join("config.lock")).unwrap();
+    lock.lock().unwrap();
+    installer(&home).arg("uninstall").assert().failure();
+    assert_eq!(read(), settings);
+    assert!(home.path().join(".broglow/freehand-hooks.json").is_file());
+    drop(lock);
+    // No override on the second invocation. Retry uses the install record.
+    installer(&home).arg("uninstall").assert().success();
+    assert_eq!(read(), original);
+}
+
+#[test]
 fn install_and_uninstall_write_through_a_settings_symlink() {
     // Dotfiles setups link ~/.claude/settings.json to a file they manage; the
     // link must survive and its target must change, never the link itself.

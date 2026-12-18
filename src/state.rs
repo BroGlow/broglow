@@ -142,6 +142,10 @@ pub struct Ancestor {
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
 pub struct HookState {
     pub sessions: HashMap<String, SessionStatus>,
+    /// Only sessions reported by FreeHand's observational hooks.
+    #[cfg(unix)]
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub freehand: HashMap<String, crate::freehand::Tracking>,
     /// Source activity and dismissals for read-only T3 Code projections.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub t3_threads: HashMap<String, crate::t3::Tracking>,
@@ -276,6 +280,7 @@ pub(crate) struct LampReader {
 impl LampReader {
     pub(crate) fn refresh(&mut self) -> &HookState {
         crate::t3::refresh();
+        let t3_scanned = crate::t3::last_complete_scan();
         let contents = std::fs::read_to_string(state_file_path()).ok();
         let cfg = crate::config::read_config_strict().unwrap_or_else(|_| crate::config::Config {
             // An unreadable configuration cannot authorize displaying peers.
@@ -297,7 +302,7 @@ impl LampReader {
             {
                 self.loads += 1;
             }
-            (self.state, self.key) = load_state(contents, &cfg);
+            (self.state, self.key) = load_state(contents, &cfg, t3_scanned);
         }
         self.config = cfg;
         // Owner exit and the 24-hour fallback do not require a hook or a file change.
@@ -330,6 +335,7 @@ pub fn read_hook_state() -> HookState {
 fn load_state(
     contents: Option<String>,
     cfg: &crate::config::Config,
+    t3_scanned: Option<DateTime<Utc>>,
 ) -> (HookState, Option<StateKey>) {
     let Some((text, mut state)) = contents.and_then(|text| {
         let state = serde_json::from_str::<HookState>(&text).ok()?;
@@ -337,9 +343,19 @@ fn load_state(
     }) else {
         return (HookState::default(), None);
     };
-    let key = if !state.codex_questions.is_empty() || !state.codex_turns.is_empty() {
-        // Stop can precede the terminal record; readers retry without a hook.
-        match crate::hook::try_update_state(crate::codex::reconcile_rollouts) {
+    let pending = !state.codex_questions.is_empty() || !state.codex_turns.is_empty();
+    // Idle FreeHand sessions can stay open for days. Only take the writer
+    // lock on a transition, then recheck against the latest hook state.
+    #[cfg(unix)]
+    let pending = crate::freehand::reconcile(&mut state) || pending;
+    let key = if pending {
+        // Codex terminal records can arrive late. FreeHand has no prompt hook.
+        match crate::hook::try_update_state(|state| {
+            let changed = crate::codex::reconcile_rollouts(state);
+            #[cfg(unix)]
+            let changed = changed | crate::freehand::reconcile(state);
+            changed
+        }) {
             Ok(Some(updated)) => {
                 state = updated.state;
                 Some(StateKey::new(updated.contents, &state, updated.keep))
@@ -362,7 +378,21 @@ fn load_state(
     // Apply before both display-name refresh and aggregate/LED computation.
     // Keep the tombstones on disk so later hooks cannot resurrect these runs.
     state.sessions.retain(|_, s| !s.is_codex_background());
-    crate::t3::filter_provider_sessions(&mut state, cfg.t3_linked_machines_enabled);
+    // FreeHand can transition without a hook or a change to state.json.
+    #[cfg(unix)]
+    let key = key.filter(|_| state.freehand.is_empty());
+    let key = key.filter(|_| {
+        !state
+            .sessions
+            .values()
+            .any(|s| s.harness.as_deref() == Some("freehand") && s.t3_hosted == Some(true))
+    });
+    crate::t3::filter_provider_sessions(
+        &mut state,
+        cfg.t3_linked_machines_enabled,
+        t3_scanned,
+        Utc::now(),
+    );
     (state, key)
 }
 
@@ -496,8 +526,16 @@ fn clear_sessions(target: Option<&str>) -> anyhow::Result<()> {
         acquire_state_lock().ok_or_else(|| anyhow::anyhow!("Could not lock session state"))?;
     let content = std::fs::read_to_string(&path)?;
     let mut state: HookState = serde_json::from_str(&content)?;
-    // Recheck late Codex failures under the writer lock before discarding cursors.
-    let reconciled = target.is_none() && crate::codex::reconcile_rollouts(&mut state);
+    // Both late Codex failures and hookless FreeHand resumes can invalidate
+    // the paused list. Recheck under the writer lock before discarding cursors.
+    let reconciled = if target.is_none() {
+        let changed = crate::codex::reconcile_rollouts(&mut state);
+        #[cfg(unix)]
+        let changed = changed | crate::freehand::reconcile(&mut state);
+        changed
+    } else {
+        false
+    };
     let count = state.sessions.len();
     let removed: Vec<String> = state
         .sessions
@@ -508,6 +546,10 @@ fn clear_sessions(target: Option<&str>) -> anyhow::Result<()> {
         .map(|(id, _)| id.clone())
         .collect();
     for id in removed {
+        #[cfg(unix)]
+        if !crate::freehand::dismiss(&mut state, &id, target.is_none()) {
+            continue;
+        }
         crate::t3::dismiss(&mut state, &id);
         state.sessions.remove(&id);
     }

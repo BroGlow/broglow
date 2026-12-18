@@ -4,6 +4,8 @@ mod codex;
 mod config;
 mod copilot;
 mod flash;
+#[cfg(unix)]
+mod freehand;
 mod harness;
 mod hook;
 mod led;
@@ -43,7 +45,7 @@ use crate::app::App;
 #[command(
     name = "broglow",
     version,
-    about = "TUI dashboard for Claude Code, opencode, Codex CLI, GitHub Copilot CLI, and T3 Code sessions"
+    about = "TUI dashboard for Claude Code, opencode, Codex CLI, GitHub Copilot CLI, T3 Code, and FreeHand (macOS and Linux)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -88,6 +90,10 @@ enum Commands {
     /// (internal) Codex hook shim: Claude-dialect payload → normalized event
     #[command(hide = true)]
     CodexHook,
+    /// (internal) FreeHand session and turn notifications
+    #[cfg(unix)]
+    #[command(hide = true)]
+    FreehandHook,
     /// (internal) Copilot hook shim: per-event payload → normalized event
     #[command(hide = true)]
     CopilotHook {
@@ -158,6 +164,8 @@ fn main() -> anyhow::Result<()> {
         Some(Commands::Hook) => hook::run(),
         Some(Commands::Event) => hook::run_event(),
         Some(Commands::CodexHook) => hook::run_codex_hook(),
+        #[cfg(unix)]
+        Some(Commands::FreehandHook) => freehand::run_hook(),
         Some(Commands::CopilotHook { event }) => hook::run_copilot_hook(&event),
         Some(Commands::Name {
             session_id,
@@ -384,9 +392,7 @@ fn first_run_setup_tui() {
     if already_set_up() {
         return;
     }
-    println!(
-        "First run: registering hooks for Claude Code and every detected coding agent (opencode, Codex, Copilot), then starting the menu bar daemon…\n"
-    );
+    println!("First run: setting up detected coding agents, then starting the menu bar daemon…\n");
     if let Err(e) = install_hooks() {
         eprintln!("broglow: first-run setup failed: {e:#}\nRun `broglow install` to finish setup.");
     }
@@ -415,7 +421,7 @@ fn uninstall_hooks() -> anyhow::Result<()> {
 
     // Remove every harness's wiring (best-effort; each is marker-guarded so a
     // hand-rolled file is never deleted).
-    harness::uninstall_all();
+    let adapters = harness::uninstall_all();
 
     // Remove hooks from settings.json
     let settings_file = harness::claude::settings_path();
@@ -443,6 +449,9 @@ fn uninstall_hooks() -> anyhow::Result<()> {
         println!("Removed hooks from {}", settings_file.display());
     }
 
+    // Keep installation records for retry if a settings file was busy.
+    adapters
+        .context("Uninstall incomplete. Fix the hook removal error and retry broglow uninstall")?;
     // Stop the daemon before deleting its bundle/state.
     uninstall_autostart()?;
 

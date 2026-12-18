@@ -4,8 +4,8 @@
 
 Follow the standalone product scope and routing in [AGENTS.md](AGENTS.md).
 
-A single Rust binary that monitors local Claude Code, Codex, opencode, Copilot CLI
-and T3 Code sessions, plus linked T3 peer machines. It ships three faces of the
+A single Rust binary that monitors local Claude Code, Codex, opencode, Copilot CLI,
+FreeHand and T3 Code sessions, plus linked T3 peer machines. It ships three faces of the
 same executable:
 
 - **TUI dashboard** (`broglow`) — a ratatui table of all sessions with live status.
@@ -60,6 +60,7 @@ grant or board operation: record those acceptance checks separately.
 | `hook` *(hidden)* | Claude Code hook backend; reads one event as JSON on stdin |
 | `event` *(hidden)* | Normalized-event backend for non-Claude harnesses (opencode); reads one event as JSON on stdin |
 | `codex-hook` *(hidden)* | Codex shim: reads one Claude-dialect hook payload on stdin, maps it to a normalized event |
+| `freehand-hook` *(hidden, Unix)* | Reads a FreeHand session-start or turn-end payload from stdin. |
 | `copilot-hook <event>` *(hidden)* | Copilot shim: reads one per-event payload on stdin (the event name rides on argv), maps it to a normalized event |
 | `name <id> <transcript>` *(hidden)* | Detached auto-namer; titles an untitled session via the `claude` CLI, falling back to the first prompt |
 
@@ -85,6 +86,27 @@ grant or board operation: record those acceptance checks separately.
   (one command group per lifecycle event, the event name baked into argv because
   Copilot payloads don't carry it; ownership proven by the `copilot-hook` command
   string — JSON has no comments for the managed-by marker).
+- **freehand.rs** — Microsoft FreeHand on Unix. Merge only `on_session_start`
+  and `post_turn` under FreeHand's `config.lock`. Never register the blocking
+  `pre_bash`. Follow reported sessions only. Like FreeHand's `Controller.watch`,
+  check journal size and probe `.state/session.lock` on activity or during a turn.
+  The hook command uses `exec` so its parent PID identifies the owner even without
+  a tty. In `freehand/settings.rs`, preserve profile order and record both
+  the home and the resolved settings target for uninstall. On upgrades, refresh
+  the executable in existing managed commands across registered profiles.
+  Opening history must not replace a live owner. For shared turns, check
+  the lock file against known client descriptors in `freehand/writer.rs`.
+  Keep tracking hidden archived web sessions because restore reuses the same
+  controller. For interruptions between polls, require growth in both the
+  journal and `messages.json`, in either order, plus a new runtime metadata save.
+  Compare the modification times of `.state/meta.json` and `.state/workbench.json`
+  to distinguish CLI and controller activity. Never read their contents.
+  For T3-hosted ACP hooks, strip any local profile suffix before matching
+  the ID after `freehand:` to the strong `acpRegistry` native ID.
+  Release unmatched rows only after a successful local
+  scan started at least one poll interval after the update. The driver is shared
+  and the instance name is configurable.
+  See [FreeHand setup](site/guide/en/agents.md#freehand-setup).
 - **t3.rs** — read-only T3 Code v2 SQLite projection, automatic source discovery
   (`userdata` and `dev` under `~/.t3`; explicit `T3CODE_HOME` selects
   only `userdata`), local-server PID liveness, provider-session
@@ -226,7 +248,7 @@ See `state::aggregate`.
 Sessions from other coding agents flow into the *same* `state.json` and so light up the
 TUI, tray, aggregate, and LED with no reader changes — every reader lists hook-state
 sessions, whatever agent wrote them. The adapter is deliberately
-thin. T3 Code is the polling exception: the shared state reader refreshes local
+thin. T3 Code uses polling alone: the shared state reader refreshes local
 and linked-peer state without hooks, using the same locked BroGlow state writer
 and existing session/aggregate consumers.
 
@@ -236,7 +258,7 @@ and existing session/aggregate consumers.
   projects and threads, hidden subagents and side chats out of live status.
   Pending approvals/questions override active turns; completed or
   interrupted turns pause; a dead local server ends live status. Keep underlying
-  Claude/Codex hooks deduplicated by provider session ID and hook provenance, so a
+  Claude, Codex and FreeHand hooks deduplicated by native ID and hook provenance, so a
   native CLI resume remains visible. Exclude local import-only history from live
   T3 work and native-session ownership; MCP import filtering requires known markers.
   Dismissal resumes only on activity, not a
@@ -465,7 +487,7 @@ and existing session/aggregate consumers.
   `opencode_usage.rs` stores completed plugin message totals in a locked, atomic
   numeric ledger only while enabled; collection begins after plugin installation
   and opt-in, with no historical import. Usage events never change session status.
-  Copilot has session tracking only. While disabled, the refresher does no scan,
+  Copilot and FreeHand have session tracking only. While disabled, the refresher does no scan,
   credential access or network work and cached UI data stays hidden. Running
   `broglow usage` explicitly authorizes one foreground snapshot.
 - **Project grouping is one order and one label rule** (`group_by_project`, set in the

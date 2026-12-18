@@ -4,7 +4,7 @@
 //! default — its sessions carry no `harness` tag and use the native hook
 //! backend, so it has no entry in the table; its paths and detection live in
 //! [`claude`] and its UI identity is [`CLAUDE_LABEL`] and [`CLAUDE_ICON`].
-//! Every *other* agent (opencode, Codex CLI, GitHub Copilot CLI) is one
+//! Every *other* agent is one
 //! [`Adapter`]: its detection, its plugin/hook install + uninstall, and its UI
 //! badge, label and icon, all behind one small table.
 //!
@@ -36,7 +36,7 @@ pub struct Adapter {
     pub install: fn() -> anyhow::Result<()>,
     /// Remove what `install` wrote — only files that still carry our managed-by
     /// marker, so a user's hand-rolled file is never deleted.
-    pub uninstall: fn(),
+    pub uninstall: fn() -> anyhow::Result<()>,
 }
 
 /// Claude Code's own files. Every `~/.claude` path broglow reads or writes is
@@ -76,6 +76,17 @@ pub const ADAPTERS: &[Adapter] = &[
     opencode::ADAPTER,
     codex::ADAPTER,
     copilot::ADAPTER,
+    #[cfg(unix)]
+    Adapter {
+        name: "freehand",
+        badge: "fh",
+        label: "FreeHand",
+        // A pen tracing a short line.
+        icon: "M2 12l1-4 7-7 3 3-7 7-4 1M8 3l3 3M2 14h12",
+        detected: || freehand_detected() || crate::freehand::registered(),
+        install: || crate::freehand::install(freehand_detected()),
+        uninstall: crate::freehand::uninstall,
+    },
     Adapter {
         name: "t3code",
         badge: "t3",
@@ -87,6 +98,11 @@ pub const ADAPTERS: &[Adapter] = &[
         uninstall: crate::t3::uninstall,
     },
 ];
+
+#[cfg(unix)]
+fn freehand_detected() -> bool {
+    crate::freehand::home().is_some_and(|p| p.is_dir()) || is_on_path("freehand")
+}
 
 /// Set up every *detected* harness's wiring. Best-effort per adapter: a failure
 /// to write one never blocks the others or the Claude hook registration.
@@ -106,10 +122,19 @@ pub fn install_all() -> Vec<&'static str> {
 
 /// Remove every harness's wiring. Each `uninstall` is marker-guarded, so this is
 /// safe to call unconditionally.
-pub fn uninstall_all() {
+pub fn uninstall_all() -> anyhow::Result<()> {
+    let mut failures = Vec::new();
     for a in ADAPTERS {
-        (a.uninstall)();
+        if let Err(error) = (a.uninstall)() {
+            failures.push(format!("{}: {error:#}", a.label));
+        }
     }
+    anyhow::ensure!(
+        failures.is_empty(),
+        "Could not remove hooks for {}",
+        failures.join(", ")
+    );
+    Ok(())
 }
 
 /// The UI badge for a harness name: the adapter's explicit tag, or a two-char
@@ -323,8 +348,9 @@ pub mod opencode {
         Ok(())
     }
 
-    fn uninstall() {
+    fn uninstall() -> anyhow::Result<()> {
         super::remove_if_managed(&plugin_path());
+        Ok(())
     }
 }
 
@@ -361,8 +387,9 @@ pub mod codex {
         crate::codex::install_hooks()
     }
 
-    fn uninstall() {
+    fn uninstall() -> anyhow::Result<()> {
         crate::codex::uninstall_hooks();
+        Ok(())
     }
 }
 
@@ -399,8 +426,9 @@ pub mod copilot {
         crate::copilot::install_hooks()
     }
 
-    fn uninstall() {
+    fn uninstall() -> anyhow::Result<()> {
         crate::copilot::uninstall_hooks();
+        Ok(())
     }
 }
 

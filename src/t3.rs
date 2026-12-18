@@ -6,7 +6,7 @@ mod remote;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -157,7 +157,9 @@ pub fn install() -> anyhow::Result<()> {
     Ok(())
 }
 
-pub fn uninstall() {}
+pub fn uninstall() -> anyhow::Result<()> {
+    Ok(())
+}
 
 #[derive(Deserialize)]
 struct RuntimeState {
@@ -252,6 +254,16 @@ struct CachedSource {
 
 static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
 static POLLING: AtomicBool = AtomicBool::new(false);
+static LAST_COMPLETE_SCAN_US: AtomicI64 = AtomicI64::new(0);
+
+/// Sample before reading state.json. A poll that publishes its provider IDs
+/// during the read cannot make an older snapshot safe to display.
+pub fn last_complete_scan() -> Option<DateTime<Utc>> {
+    match LAST_COMPLETE_SCAN_US.load(Ordering::Acquire) {
+        0 => None,
+        micros => DateTime::from_timestamp_micros(micros),
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct FileStamp {
@@ -331,6 +343,7 @@ fn poll_sources() {
     cache.last_attempt = Some(Instant::now());
     let mut snapshots = Vec::new();
     let mut queried = Vec::new();
+    let started = Utc::now().timestamp_micros();
     let selected = sources();
     let selected_keys: Vec<_> = selected.iter().map(|source| source.key.clone()).collect();
     cache.sources.retain(|key, _| selected_keys.contains(key));
@@ -402,6 +415,9 @@ fn poll_sources() {
                 .and_then(|bytes| serde_json::from_slice::<HookState>(&bytes).ok())
                 .is_some_and(|state| !state.t3_threads.is_empty())
         {
+            if complete {
+                LAST_COMPLETE_SCAN_US.store(started, Ordering::Release);
+            }
             return;
         }
         // Re-read under the writer lock. A hook may have changed state
@@ -429,6 +445,9 @@ fn poll_sources() {
                 at: now,
             });
         }
+    }
+    if complete {
+        LAST_COMPLETE_SCAN_US.store(started, Ordering::Release);
     }
     for (key, stamp, snapshot) in queried {
         cache.sources.insert(key, CachedSource { stamp, snapshot });
@@ -672,7 +691,7 @@ pub(crate) fn hook_hosted(harness: Option<&str>) -> Option<bool> {
         Some("codex") => Some(
             acp || std::env::var("CODEX_INTERNAL_ORIGINATOR_OVERRIDE").as_deref() == Ok("T3 Code"),
         ),
-        None | Some("claude") => {
+        None | Some("claude" | "freehand") => {
             Some(acp || std::env::var_os("T3CODE_THREAD_ID").is_some_and(|id| !id.is_empty()))
         }
         // shortcut: OpenCode SDK exposes no hook-time owner marker; retain ID
@@ -1507,7 +1526,7 @@ fn newer_time(at: &str, previous: Option<&str>) -> bool {
     })
 }
 
-fn stable_hash(bytes: &[u8]) -> u64 {
+pub(crate) fn stable_hash(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf29ce484222325_u64, |hash, byte| {
         (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
     })
@@ -1522,13 +1541,27 @@ pub fn dismiss(state: &mut HookState, id: &str) {
 /// Display-only: hooks retain their own state, but never duplicate their host
 /// T3 thread, including descendants and threads the user dismissed or archived.
 #[cfg(test)]
-fn hide_provider_sessions(state: &mut HookState) {
-    let include_remote =
-        crate::config::read_config_strict().is_ok_and(|cfg| cfg.t3_linked_machines_enabled);
-    filter_provider_sessions(state, include_remote);
+pub fn hide_provider_sessions(state: &mut HookState, scanned: Option<DateTime<Utc>>) {
+    hide_provider_sessions_at(state, scanned, Utc::now());
 }
 
-pub(crate) fn filter_provider_sessions(state: &mut HookState, include_remote: bool) {
+#[cfg(test)]
+fn hide_provider_sessions_at(
+    state: &mut HookState,
+    scanned: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) {
+    let include_remote =
+        crate::config::read_config_strict().is_ok_and(|cfg| cfg.t3_linked_machines_enabled);
+    filter_provider_sessions(state, include_remote, scanned, now);
+}
+
+pub(crate) fn filter_provider_sessions(
+    state: &mut HookState,
+    include_remote: bool,
+    scanned: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) {
     let mut native = HashMap::<(&str, &str), Option<DateTime<Utc>>>::new();
     for tracking in state.t3_threads.values() {
         let cutoff = tracking
@@ -1559,7 +1592,31 @@ pub(crate) fn filter_provider_sessions(state: &mut HookState, include_remote: bo
         if session.t3_hosted == Some(false) {
             return true;
         }
-        match native.get(&(session.harness.as_deref().unwrap_or("claude"), id.as_str())) {
+        let harness = session.harness.as_deref().unwrap_or("claude");
+        if let ("freehand", Some(true), Some(sid)) =
+            (harness, session.t3_hosted, id.strip_prefix("freehand:"))
+        {
+            // On cold start even an old hook can precede the first scan.
+            // A direct FreeHand turn reports its own provenance, so a late
+            // hosted update cannot resurrect a thread after the server exits.
+            // T3 reports the native ID without BroGlow's profile suffix.
+            let native_id = sid.split_once(':').map_or(sid, |(id, _)| id);
+            if native.contains_key(&("acpRegistry", native_id)) {
+                return false;
+            }
+            // An early scan can miss a native ID published just after the
+            // hook. Only release the fallback after a later complete scan.
+            let Some(scan) = scanned else { return false };
+            return session
+                .last_updated
+                .parse::<DateTime<Utc>>()
+                .map_or(true, |at| {
+                    (scan.min(now) - at)
+                        .to_std()
+                        .is_ok_and(|age| age >= POLL_INTERVAL)
+                });
+        }
+        match native.get(&(harness, id.as_str())) {
             None => true,
             Some(None) => false,
             Some(Some(_)) if session.t3_hosted == Some(true) => false,
@@ -2498,7 +2555,7 @@ mod tests {
             let mut state = HookState::default();
             state.sessions.insert("native".into(), native.clone());
             apply_snapshots(&mut state, &[read_snapshot(&connection, &source).unwrap()]);
-            hide_provider_sessions(&mut state);
+            hide_provider_sessions(&mut state, Some(Utc::now()));
             assert!(
                 state.sessions.contains_key("native"),
                 "importing {driver} must not claim its native session"
@@ -2507,7 +2564,7 @@ mod tests {
             // Opening an imported conversation attaches a runtime before any turn.
             connection.execute("UPDATE orchestration_v2_projection_provider_threads SET payload_json = json_set(payload_json, '$.providerSessionId', 'opened')", []).unwrap();
             apply_snapshots(&mut state, &[read_snapshot(&connection, &source).unwrap()]);
-            hide_provider_sessions(&mut state);
+            hide_provider_sessions(&mut state, Some(Utc::now()));
             assert!(
                 state.sessions.contains_key("native"),
                 "opening imported history must not claim it"
@@ -2535,14 +2592,14 @@ mod tests {
             let continued = read_snapshot(&connection, &source).unwrap();
             assert_eq!(continued.threads.len(), 1);
             apply_snapshots(&mut state, &[continued]);
-            hide_provider_sessions(&mut state);
+            hide_provider_sessions(&mut state, Some(Utc::now()));
             assert!(
                 !state.sessions.contains_key("native"),
                 "real T3 work must still deduplicate {driver}"
             );
             native.t3_hosted = Some(false);
             state.sessions.insert("native".into(), native);
-            hide_provider_sessions(&mut state);
+            hide_provider_sessions(&mut state, Some(Utc::now()));
             assert!(
                 state.sessions.contains_key("native"),
                 "native resumes must remain independent"
@@ -2639,7 +2696,7 @@ mod tests {
         assert!(state.question_expiry.is_none());
         assert!(state.capacity_alert.is_none());
         let mut display = state.clone();
-        hide_provider_sessions(&mut display);
+        hide_provider_sessions(&mut display, Some(Utc::now()));
         assert!(display.sessions.is_empty());
         assert!(!apply_snapshots(&mut state, std::slice::from_ref(&settled)));
 
@@ -2914,6 +2971,158 @@ mod tests {
     }
 
     #[test]
+    fn new_hosted_freehand_hooks_wait_one_poll_for_the_native_reference() {
+        let now = AT.parse::<DateTime<Utc>>().unwrap();
+        let state: HookState = serde_json::from_value(json!({"sessions": {
+            "freehand:acp": {"harness":"freehand", "t3_hosted":true, "status":"inactive", "last_updated":AT},
+            "freehand:cli": {"harness":"freehand", "t3_hosted":false, "status":"active", "last_updated":AT}
+        }})).unwrap();
+        let mut initial = state.clone();
+        hide_provider_sessions_at(&mut initial, None, now + POLL_INTERVAL);
+        assert_eq!(initial.sessions.len(), 1);
+        assert!(initial.sessions.contains_key("freehand:cli"));
+        let mut fresh = state.clone();
+        hide_provider_sessions_at(&mut fresh, Some(now), now);
+        assert!(!fresh.sessions.contains_key("freehand:acp"));
+        let mut stale = state.clone();
+        hide_provider_sessions_at(
+            &mut stale,
+            Some(now - Duration::from_millis(1)),
+            now + POLL_INTERVAL,
+        );
+        assert!(!stale.sessions.contains_key("freehand:acp"));
+        let mut early = state.clone();
+        hide_provider_sessions_at(
+            &mut early,
+            Some(now + Duration::from_millis(100)),
+            now + Duration::from_secs(5),
+        );
+        assert!(
+            !early.sessions.contains_key("freehand:acp"),
+            "the early poll missed the provider ID"
+        );
+        let mut fractional = state.clone();
+        fractional
+            .sessions
+            .get_mut("freehand:acp")
+            .unwrap()
+            .last_updated = (now + Duration::from_millis(810)).to_rfc3339();
+        hide_provider_sessions_at(
+            &mut fractional,
+            Some(now + POLL_INTERVAL),
+            now + POLL_INTERVAL,
+        );
+        assert!(!fractional.sessions.contains_key("freehand:acp"));
+        let mut unmatched = state;
+        hide_provider_sessions_at(
+            &mut unmatched,
+            Some(now + POLL_INTERVAL),
+            now + POLL_INTERVAL,
+        );
+        assert!(unmatched.sessions.contains_key("freehand:acp"));
+    }
+
+    #[test]
+    fn freehand_acp_uses_the_host_thread_only_for_a_matching_hosted_session() {
+        let (_directory, source, connection) = fixture();
+        let sid = "20261217-030000-abcdef";
+        let key = format!("freehand:{sid}");
+        let mut row = read_snapshot(&connection, &source).unwrap().threads[0]
+            .session
+            .clone();
+        row.harness = Some("freehand".into());
+        row.t3_hosted = Some(true);
+        let mut state = HookState::default();
+        state.sessions.insert(key.clone(), row.clone());
+        connection.execute(
+            "INSERT INTO orchestration_v2_projection_provider_threads VALUES ('provider', 'thread', ?1)",
+            [json!({"providerInstanceId":"custom-name","providerSessionId":"different-id",
+                "nativeThreadRef":{"driver":"acpRegistry","nativeId":sid,"strength":"strong"}}).to_string()],
+        ).unwrap();
+        let display = |state: &mut HookState| {
+            apply_snapshots(state, &[read_snapshot(&connection, &source).unwrap()]);
+            let mut display = state.clone();
+            hide_provider_sessions_at(
+                &mut display,
+                Some(LATER.parse().unwrap()),
+                LATER.parse().unwrap(),
+            );
+            display.sessions
+        };
+        assert!(
+            display(&mut state).contains_key(&key),
+            "history alone owns nothing"
+        );
+        add_run(&connection, "run", 1, "running", json!({}));
+        connection.execute("UPDATE orchestration_v2_projection_provider_threads SET payload_json = json_set(payload_json, '$.firstRunOrdinal', 1)", []).unwrap();
+        add_thread(
+            &connection,
+            "child",
+            json!({"lineage":{"relationshipToParent":"subagent"}}),
+        );
+        connection.execute(
+            "INSERT INTO orchestration_v2_projection_provider_threads VALUES ('child-provider', 'child', ?1)",
+            [json!({"nativeThreadRef":{"driver":"acpRegistry","nativeId":"child-id","strength":"strong"}}).to_string()],
+        ).unwrap();
+        state
+            .sessions
+            .insert("freehand:child-id".into(), row.clone());
+        let thread = format!("{}thread", source.key);
+        state
+            .sessions
+            .insert(format!("{key}:0123456789abcdef"), row.clone());
+        let running = display(&mut state);
+        assert_eq!(running[&thread].status, Status::Active);
+        assert_eq!(
+            running.len(),
+            1,
+            "the native paused row would turn the lamp yellow"
+        );
+        for kind in ["user_input", "command"] {
+            connection
+                .execute(
+                    "INSERT OR REPLACE INTO orchestration_v2_projection_runtime_requests
+                     VALUES ('request', 'thread', ?1, 'pending', ?2, NULL, '{}')",
+                    [kind, AT],
+                )
+                .unwrap();
+            let waiting = display(&mut state);
+            assert_eq!(waiting.len(), 1);
+            assert_eq!(waiting[&thread].status, Status::NeedsHelp);
+            assert_eq!(
+                waiting[&thread].notification_type,
+                Some(format!("t3code_{kind}"))
+            );
+        }
+        connection
+            .execute_batch(
+                "UPDATE orchestration_v2_projection_runtime_requests SET status='resolved';
+                 UPDATE orchestration_v2_projection_runs SET status='completed';",
+            )
+            .unwrap();
+        let paused = display(&mut state);
+        assert_eq!(paused.len(), 1);
+        assert_eq!(paused[&thread].status, Status::Inactive);
+        connection
+            .execute(
+                "UPDATE orchestration_v2_projection_threads SET payload_json = ?1 WHERE thread_id = 'thread'",
+                [json!({"settledOverride":"settled"}).to_string()],
+            )
+            .unwrap();
+        assert!(display(&mut state).is_empty());
+        state.sessions.insert("freehand:other".into(), row.clone());
+        assert!(display(&mut state).contains_key("freehand:other"));
+        for hosted in [Some(false), None] {
+            row.t3_hosted = hosted;
+            state.sessions.insert(key.clone(), row.clone());
+            assert!(
+                display(&mut state).contains_key(&key),
+                "ACP is shared by many agents"
+            );
+        }
+    }
+
+    #[test]
     fn thread_metadata_filters_namespace_and_provider_dedup() {
         let (_directory, source, connection) = fixture();
         add_run(&connection, "run", 1, "running", json!({}));
@@ -2972,7 +3181,7 @@ mod tests {
             session_id: Some("codex-native".into()),
             occurred_at: AT.into(),
         });
-        hide_provider_sessions(&mut state);
+        hide_provider_sessions(&mut state, Some(Utc::now()));
         assert!(
             state.question_expiry.is_none(),
             "hosted Codex ending does not close T3 question"
@@ -2989,7 +3198,7 @@ mod tests {
                     resumed.status = status.clone();
                     resumed.t3_hosted = Some(hosted);
                     state.sessions.insert(id.to_owned(), resumed);
-                    hide_provider_sessions(&mut state);
+                    hide_provider_sessions(&mut state, Some(Utc::now()));
                     assert_eq!(
                         state.sessions.contains_key(id),
                         !hosted,
@@ -3223,7 +3432,7 @@ mod tests {
             Some(offline_at.as_str())
         );
         state.sessions.insert("native".into(), native.clone());
-        hide_provider_sessions(&mut state);
+        hide_provider_sessions(&mut state, Some(Utc::now()));
         assert!(
             !state.sessions.contains_key("native"),
             "server shutdown must not expose stale native-hook rows"
@@ -3233,14 +3442,14 @@ mod tests {
         .to_rfc3339();
         native.t3_hosted = Some(true);
         state.sessions.insert("native".into(), native.clone());
-        hide_provider_sessions(&mut state);
+        hide_provider_sessions(&mut state, Some(Utc::now()));
         assert!(
             !state.sessions.contains_key("native"),
             "a late hosted hook is not a CLI resume"
         );
         native.t3_hosted = None;
         state.sessions.insert("native".into(), native);
-        hide_provider_sessions(&mut state);
+        hide_provider_sessions(&mut state, Some(Utc::now()));
         assert!(
             state.sessions.contains_key("native"),
             "a native CLI resumed after T3 exits must remain visible"
@@ -3470,7 +3679,9 @@ mod tests {
                 cache.last_attempt = None;
             }
         }
+        assert!(last_complete_scan().is_none());
         poll_sources();
+        assert!(last_complete_scan().is_some());
         assert!(
             !crate::config::data_dir().exists(),
             "absent T3 must preserve first-run setup"
@@ -3499,6 +3710,15 @@ mod tests {
             1,
             "explicit override must isolate defaults"
         );
+        LAST_COMPLETE_SCAN_US.store(0, Ordering::Release);
+        connection.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        allow_refresh();
+        poll_sources();
+        assert!(
+            last_complete_scan().is_none(),
+            "a busy T3 source was never scanned"
+        );
+        connection.execute_batch("ROLLBACK").unwrap();
         allow_refresh();
         poll_sources();
         let raw = || -> HookState {
@@ -3561,6 +3781,7 @@ mod tests {
         );
 
         let lock = crate::state::acquire_state_lock().unwrap();
+        LAST_COMPLETE_SCAN_US.store(0, Ordering::Release);
         connection
             .execute(
                 "UPDATE orchestration_v2_projection_runs SET status = 'failed'",
@@ -3570,9 +3791,14 @@ mod tests {
         allow_refresh();
         poll_sources();
         assert_eq!(raw().sessions[&id].status, Status::Active);
+        assert!(
+            last_complete_scan().is_none(),
+            "state lock prevented publication"
+        );
         drop(lock);
         allow_refresh();
         poll_sources();
+        assert!(last_complete_scan().is_some());
         assert_eq!(raw().sessions[&id].status, Status::NeedsHelp);
         std::fs::write(source.data().join("server-runtime.json"), "broken").unwrap();
         allow_refresh();

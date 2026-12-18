@@ -20,7 +20,8 @@ broglow install
 
 The required `broglow install` step installs the menu-bar app and starts it at
 login. It sets up only the agents it detects, adding hooks for Claude Code,
-Codex and GitHub Copilot CLI and a plugin for opencode. In Codex,
+Codex, GitHub Copilot CLI and [FreeHand](agents.md#freehand-setup) (macOS and Linux),
+plus a plugin for opencode. In Codex,
 [review the hooks](agents.md#codex-setup). [T3 Code](agents.md#t3-code-setup)
 works automatically without hooks. No Homebrew, or on Windows or Linux?
 See [Alternative installations](alternatives.md).
