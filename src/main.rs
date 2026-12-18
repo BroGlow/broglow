@@ -590,7 +590,7 @@ fn uninstall_run_key() -> anyhow::Result<()> {
 // Autostart — macOS (launchd LaunchAgent)
 // ----------------------------------------------------------------------------
 
-#[cfg(target_os = "macos")]
+#[cfg(any(test, target_os = "macos"))]
 pub(crate) const LAUNCH_AGENT_LABEL: &str = "io.github.broglow.menubar";
 #[cfg(target_os = "macos")]
 const INFO_PLIST: &str = "Contents/Info.plist";
@@ -689,7 +689,7 @@ fn create_mac_bundle(
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(test, target_os = "macos"))]
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -698,27 +698,59 @@ fn xml_escape(s: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-#[cfg(target_os = "macos")]
-const LAUNCH_AGENT_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+#[cfg(not(windows))]
+fn absolute_t3_home() -> std::io::Result<Option<PathBuf>> {
+    std::env::var_os("T3CODE_HOME")
+        .filter(|home| !home.is_empty())
+        .map(std::path::absolute)
+        .transpose()
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn launch_agent_plist(
+    exe: &std::path::Path,
+    dir: &std::path::Path,
+    custom: bool,
+    t3: Option<&std::path::Path>,
+) -> String {
+    let bin = xml_escape(&exe.to_string_lossy());
+    let data = xml_escape(&dir.to_string_lossy());
+    let mut environment = String::new();
+    if custom || t3.is_some() {
+        environment.push_str("\n    <key>EnvironmentVariables</key>\n    <dict>");
+        for (name, path) in [("BROGLOW_HOME", custom.then_some(dir)), ("T3CODE_HOME", t3)] {
+            if let Some(path) = path {
+                let value = xml_escape(&path.to_string_lossy());
+                environment.push_str(&format!(
+                    "\n        <key>{name}</key>\n        <string>{value}</string>"
+                ));
+            }
+        }
+        environment.push_str("\n    </dict>");
+    }
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>{{LABEL}}</string>
+    <string>{LAUNCH_AGENT_LABEL}</string>
     <key>ProgramArguments</key>
     <array>
-        <string>{{BIN}}</string>
+        <string>{bin}</string>
         <string>menubar</string>
-    </array>
+    </array>{environment}
     <key>RunAtLoad</key>
     <true/>
     <key>StandardOutPath</key>
-    <string>{{DATA}}/menubar.log</string>
+    <string>{data}/menubar.log</string>
     <key>StandardErrorPath</key>
-    <string>{{DATA}}/menubar.err</string>
+    <string>{data}/menubar.err</string>
 </dict>
 </plist>
-"#;
+"#
+    )
+}
 
 #[cfg(target_os = "macos")]
 pub(crate) fn launch_agent_path() -> PathBuf {
@@ -755,16 +787,13 @@ fn install_launch_agent() -> anyhow::Result<()> {
         "Recovery bundle already exists: {}",
         previous.display()
     );
-    let plist_content = LAUNCH_AGENT_PLIST
-        .replace("{{LABEL}}", LAUNCH_AGENT_LABEL)
-        .replace(
-            "{{BIN}}",
-            &xml_escape(&mac_bundle_executable()?.display().to_string()),
-        )
-        .replace(
-            "{{DATA}}",
-            &xml_escape(&config::data_dir().display().to_string()),
-        );
+    let data = std::path::absolute(config::data_dir())?;
+    let plist_content = launch_agent_plist(
+        &mac_bundle_executable()?,
+        &data,
+        data != config::default_data_dir(),
+        absolute_t3_home()?.as_deref(),
+    );
 
     let plist_path = launch_agent_path();
     if let Some(parent) = plist_path.parent() {
@@ -788,6 +817,9 @@ fn install_launch_agent() -> anyhow::Result<()> {
         // A tray started by opening BroGlow.app is not the launchd job, so
         // bootout leaves it running and holding the lock the new job needs.
         stop_lock_holders(&lock)?;
+        // A pre-upgrade tray may still use the old per-directory lock.
+        // Check before replacing the bundle, without signalling other files' users.
+        menubar::legacy_instance_locks()?;
         if bundle.exists() {
             std::fs::rename(&bundle, &previous)?;
         }
@@ -917,6 +949,7 @@ fn uninstall_launch_agent() -> anyhow::Result<()> {
     let service = format!("gui/{}/{LAUNCH_AGENT_LABEL}", current_uid()?);
     stop_launch_agent(&service)?;
     stop_lock_holders(&menubar::instance_lock_path())?;
+    menubar::legacy_instance_locks()?;
 
     let plist_path = launch_agent_path();
     if plist_path.exists() {
@@ -945,13 +978,54 @@ fn xdg_autostart_path() -> PathBuf {
         .join("broglow.desktop")
 }
 
+#[cfg(any(test, not(any(target_os = "macos", target_os = "windows"))))]
+fn xdg_exec(
+    exe: &std::path::Path,
+    home: Option<&std::path::Path>,
+    t3: Option<&std::path::Path>,
+) -> String {
+    // Desktop Entry string escaping is undone before Exec argument quoting.
+    // Percent signs introduce field codes even in a quoted argument.
+    fn argument(text: &str) -> String {
+        let quoted = text
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('$', "\\$")
+            .replace('`', "\\`");
+        format!(
+            "\"{}\"",
+            quoted
+                .replace('\\', "\\\\")
+                .replace('%', "%%")
+                .replace('\n', "\\n")
+                .replace('\r', "\\r")
+                .replace('\t', "\\t")
+        )
+    }
+    let mut prefix = String::new();
+    if home.is_some() || t3.is_some() {
+        prefix.push_str("/usr/bin/env ");
+        for (name, path) in [("BROGLOW_HOME", home), ("T3CODE_HOME", t3)] {
+            if let Some(path) = path {
+                prefix.push_str(&argument(&format!("{name}={}", path.display())));
+                prefix.push(' ');
+            }
+        }
+    }
+    format!("{prefix}{} menubar", argument(&exe.to_string_lossy()))
+}
+
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn install_xdg_autostart() -> anyhow::Result<()> {
     let exe = std::env::current_exe().context("Resolving current executable path")?;
-
+    let data = std::path::absolute(config::data_dir())?;
+    let exec = xdg_exec(
+        &exe,
+        (data != config::default_data_dir()).then_some(data.as_path()),
+        absolute_t3_home()?.as_deref(),
+    );
     let desktop_entry = format!(
-        "[Desktop Entry]\nType=Application\nName=BroGlow\nExec=\"{}\" menubar\nX-GNOME-Autostart-enabled=true\n",
-        exe.display()
+        "[Desktop Entry]\nType=Application\nName=BroGlow\nExec={exec}\nX-GNOME-Autostart-enabled=true\n"
     );
 
     let entry_path = xdg_autostart_path();
@@ -1076,4 +1150,56 @@ mod mac_install_tests {
         assert!(requirements[0].contains(LAUNCH_AGENT_LABEL));
         assert!(!requirements[0].contains("cdhash"));
     }
+}
+
+#[test]
+fn login_services_keep_the_installers_data_directory_and_escape_paths() {
+    use std::path::Path;
+    let exe = Path::new("/My App/broglow");
+    let dir = Path::new("/shared/a & b/$var/100%/\"name\"");
+    let plist = launch_agent_plist(exe, dir, true, Some(dir));
+    let escaped = "/shared/a &amp; b/$var/100%/&quot;name&quot;";
+    assert!(plist.contains(&format!(
+        "<key>BROGLOW_HOME</key>\n        <string>{escaped}</string>"
+    )));
+    assert!(plist.contains(&format!("<string>{escaped}/menubar.log</string>")));
+    assert!(plist.contains(&format!(
+        "<key>T3CODE_HOME</key>\n        <string>{escaped}</string>"
+    )));
+    assert!(!launch_agent_plist(exe, dir, false, None).contains("EnvironmentVariables"));
+    let t3_only = launch_agent_plist(exe, dir, false, Some(dir));
+    assert!(t3_only.contains("T3CODE_HOME"));
+    assert!(!t3_only.contains("BROGLOW_HOME"));
+    #[cfg(target_os = "macos")]
+    {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("test.plist");
+        std::fs::write(&path, plist).unwrap();
+        let output = std::process::Command::new("/usr/bin/plutil")
+            .args([
+                "-extract",
+                "EnvironmentVariables.BROGLOW_HOME",
+                "raw",
+                "-o",
+                "-",
+            ])
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap().trim_end(),
+            dir.to_str().unwrap()
+        );
+    }
+    let t3_only = xdg_exec(exe, None, Some(dir));
+    assert_eq!(
+        t3_only,
+        r#"/usr/bin/env "T3CODE_HOME=/shared/a & b/\\$var/100%%/\\"name\\"" "/My App/broglow" menubar"#
+    );
+    assert_eq!(xdg_exec(exe, None, None), r#""/My App/broglow" menubar"#);
+    assert_eq!(
+        xdg_exec(exe, Some(dir), None),
+        r#"/usr/bin/env "BROGLOW_HOME=/shared/a & b/\\$var/100%%/\\"name\\"" "/My App/broglow" menubar"#
+    );
 }

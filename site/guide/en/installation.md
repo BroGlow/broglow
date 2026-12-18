@@ -25,6 +25,11 @@ Codex and GitHub Copilot CLI and a plugin for opencode. In Codex,
 works automatically without hooks. No Homebrew, or on Windows or Linux?
 See [Alternative installations](alternatives.md).
 
+On macOS and Linux, the login service keeps the `BROGLOW_HOME` and `T3CODE_HOME`
+values you set when running `broglow install`. Relative paths start in the directory
+where you ran the command. Repeat installation after changing either location.
+On macOS, the Dashboard button opens the same BroGlow and T3 data directories as the tray.
+
 If Homebrew asks you to trust a formula, review it first. The
 [tap guide](https://github.com/BroGlow/homebrew-tap) explains how to
 limit trust to BroGlow.

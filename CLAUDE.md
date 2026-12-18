@@ -388,7 +388,11 @@ and existing session/aggregate consumers.
 ## Conventions & gotchas
 
 - **First-run auto-setup is asymmetric on purpose** (main.rs). Both entry points check
-  `already_set_up()` and act only when the data directory is missing. This also
+  `already_set_up()` and act only when the data directory is missing. The Unix
+  tray lock lives at `~/.broglow-menubar.lock` across all data directories.
+  Honor existing `.menubar.lock` files in the configured and default directories
+  during upgrades. On macOS and Linux, login services preserve explicit
+  `BROGLOW_HOME` and `T3CODE_HOME` paths. This also
   works on Codex-only machines without Claude settings. `register_hooks` creates
   the directory. `uninstall` removes only the default directory and preserves
   custom `BROGLOW_HOME` paths. The **TUI** (`first_run_setup_tui`) runs the *full* `install_hooks`

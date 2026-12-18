@@ -93,6 +93,68 @@ mod cmdline_tests {
     use super::is_menubar_cmdline;
 
     #[test]
+    fn tray_respects_legacy_locks_in_default_and_custom_data_dirs() {
+        const NAME: &str =
+            "menubar::cmdline_tests::tray_respects_legacy_locks_in_default_and_custom_data_dirs";
+        if std::env::var_os("BROGLOW_TEST_LEGACY_LOCK").is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME])
+                .env("HOME", home.path())
+                .env("BROGLOW_HOME", home.path().join("custom"))
+                .env("BROGLOW_TEST_LEGACY_LOCK", "1")
+                .status()
+                .unwrap();
+            assert!(child.success());
+            return;
+        }
+        for dir in [crate::config::default_data_dir(), crate::config::data_dir()] {
+            std::fs::create_dir_all(&dir).unwrap();
+            let old = std::fs::File::create_new(dir.join(".menubar.lock")).unwrap();
+            old.lock().unwrap();
+            assert!(super::acquire_instance_lock().is_err());
+            drop(old);
+            let _current = super::acquire_instance_lock().unwrap();
+            let old = std::fs::File::open(dir.join(".menubar.lock")).unwrap();
+            assert!(matches!(
+                old.try_lock(),
+                Err(std::fs::TryLockError::WouldBlock)
+            ));
+        }
+    }
+
+    #[test]
+    fn tray_lock_is_shared_across_data_dirs_without_marking_setup_complete() {
+        const NAME: &str = "menubar::cmdline_tests::tray_lock_is_shared_across_data_dirs_without_marking_setup_complete";
+        if let Ok(mode) = std::env::var("BROGLOW_TEST_TRAY_LOCK") {
+            assert!(!crate::already_set_up());
+            if mode == "second" {
+                assert!(super::acquire_instance_lock().is_err());
+                return;
+            }
+            let _lock = super::acquire_instance_lock().unwrap();
+            assert!(!crate::already_set_up());
+            let second = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME])
+                .env_remove("BROGLOW_HOME")
+                .env("BROGLOW_TEST_TRAY_LOCK", "second")
+                .status()
+                .unwrap();
+            assert!(second.success());
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let first = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME])
+            .env("HOME", home.path())
+            .env("BROGLOW_HOME", home.path().join("custom"))
+            .env("BROGLOW_TEST_TRAY_LOCK", "first")
+            .status()
+            .unwrap();
+        assert!(first.success());
+    }
+
+    #[test]
     fn menubar_daemon_is_recognized_even_with_spaces_in_its_path() {
         assert!(is_menubar_cmdline("broglow menubar"));
         assert!(is_menubar_cmdline("/usr/local/bin/broglow menubar"));
@@ -709,7 +771,7 @@ pub fn run(_show_on_launch: bool) -> anyhow::Result<()> {
     #[allow(unused_mut)]
     let mut event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
 
-    // One tray per machine: `install` and the TUI's `t` spawn the daemon
+    // One tray per user: `install` and the TUI's `t` spawn the daemon
     // without checking first, so a second launch must exit. Taken only once
     // a graphical session exists, so a headless launch touches no files.
     // Windows uses the named mutex above.
@@ -1364,14 +1426,75 @@ fn open_dashboard() {
 /// Launch the TUI dashboard in a fresh terminal window from the tray menu.
 #[cfg(target_os = "macos")]
 fn launch_dashboard() {
+    let (Ok(exe), Ok(data), Ok(t3)) = (
+        std::env::current_exe(),
+        std::path::absolute(config::data_dir()),
+        crate::absolute_t3_home(),
+    ) else {
+        return;
+    };
+    // Terminal starts a fresh shell. Pass the command as data to AppleScript
+    // and quote each argument separately for that shell.
     let _ = std::process::Command::new("osascript")
         .args([
             "-e",
-            "tell application \"Terminal\" to do script \"broglow\"",
-            "-e",
-            "tell application \"Terminal\" to activate",
+            r#"on run argv
+    tell application "Terminal"
+        do script (item 1 of argv)
+        activate
+    end tell
+end run"#,
         ])
+        .arg(dashboard_command(&exe, &data, t3.as_deref()))
         .spawn();
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn dashboard_command(
+    exe: &std::path::Path,
+    data: &std::path::Path,
+    t3: Option<&std::path::Path>,
+) -> String {
+    let quote =
+        |path: &std::path::Path| format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"));
+    let source = t3.map_or_else(
+        || "-u T3CODE_HOME".to_owned(),
+        |path| format!("T3CODE_HOME={}", quote(path)),
+    );
+    format!(
+        "/usr/bin/env {source} BROGLOW_HOME={} {}",
+        quote(data),
+        quote(exe)
+    )
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn dashboard_uses_the_tray_paths_even_in_a_different_shell() {
+    use std::path::Path;
+    let data = Path::new("/test/Jo's $data; echo wrong");
+    let t3 = Path::new("/test/$(false) home");
+    for home in [Some(t3), None] {
+        let cmd = dashboard_command(Path::new("/usr/bin/env"), data, home);
+        let result = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(cmd)
+            .env_clear()
+            .env("T3CODE_HOME", "other")
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        let output = String::from_utf8(result.stdout).unwrap();
+        assert!(output
+            .lines()
+            .any(|line| line == format!("BROGLOW_HOME={}", data.display())));
+        assert_eq!(
+            output
+                .lines()
+                .find_map(|line| line.strip_prefix("T3CODE_HOME=")),
+            home.and_then(Path::to_str)
+        );
+    }
 }
 
 /// Launch the TUI dashboard in a fresh console window. Prefers Windows Terminal
@@ -1415,30 +1538,70 @@ fn launch_dashboard() {
     }
 }
 
-/// Process-lifetime flock beside `config.json`; a second daemon fails to take
-/// it and exits. Released by the OS when this process ends, however it ends.
-/// Lock file name beside `config.json`.
+/// One process-lifetime lock per user, independent of BROGLOW_HOME. Creating
+/// it must not create the data directory used as the first-run setup marker.
 #[cfg(unix)]
-pub(crate) const INSTANCE_LOCK_NAME: &str = ".menubar.lock";
+pub(crate) const INSTANCE_LOCK_NAME: &str = ".broglow-menubar.lock";
 
 #[cfg(unix)]
 pub(crate) fn instance_lock_path() -> std::path::PathBuf {
-    config::config_file_path().with_file_name(INSTANCE_LOCK_NAME)
+    config::default_data_dir().with_file_name(INSTANCE_LOCK_NAME)
 }
 
 #[cfg(unix)]
-fn acquire_instance_lock() -> anyhow::Result<std::fs::File> {
-    let path = instance_lock_path();
-    std::fs::create_dir_all(path.parent().expect("config path must have a parent"))?;
+fn acquire_instance_lock() -> anyhow::Result<Vec<std::fs::File>> {
+    use std::os::unix::fs::OpenOptionsExt;
     let lock = std::fs::OpenOptions::new()
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
-        .open(path)?;
+        .open(instance_lock_path())?;
     lock.try_lock()
         .map_err(|e| anyhow::anyhow!("A BroGlow tray service is already running: {e}"))?;
-    Ok(lock)
+    let mut locks = legacy_instance_locks()?;
+    locks.push(lock);
+    Ok(locks)
+}
+
+/// Older trays locked the file beside their config. Keep those locks for
+/// the lifetime of the new tray, even when the installer changed BROGLOW_HOME.
+#[cfg(unix)]
+pub(crate) fn legacy_instance_locks() -> anyhow::Result<Vec<std::fs::File>> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let mut locks = Vec::new();
+    let mut seen = None;
+    for dir in [config::data_dir(), config::default_data_dir()] {
+        let path = dir.join(".menubar.lock");
+        let file = match std::fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).with_context(|| format!("Opening {}", path.display())),
+        };
+        let meta = file.metadata()?;
+        anyhow::ensure!(meta.is_file(), "Invalid tray lock: {}", path.display());
+        // A custom path can be an alias of the default directory.
+        let identity = (meta.dev(), meta.ino());
+        if seen == Some(identity) {
+            continue;
+        }
+        file.try_lock().with_context(|| {
+            format!(
+                "Quit the older BroGlow tray using {} and retry",
+                path.display()
+            )
+        })?;
+        seen = Some(identity);
+        locks.push(file);
+    }
+    Ok(locks)
 }
 
 /// Acquire a process-lifetime named mutex to ensure only one tray daemon runs

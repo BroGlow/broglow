@@ -72,7 +72,8 @@ T3 Code **0.1 or newer** with the v2 state database is monitored automatically f
 all its providers. BroGlow reads `userdata/statev2.sqlite` and development-build
 `dev/statev2.sqlite` under `~/.t3`.
 For a custom location, set `T3CODE_HOME` for the BroGlow process to that T3 home
-directory; an explicit home selects only its `userdata` database. The older pre-v2
+directory. An explicit home selects only its `userdata` database. On macOS and Linux,
+set it when running `broglow install` so the tray keeps it at login. The older pre-v2
 database is not supported. BroGlow never changes T3 settings, installs hooks, or
 writes to its database.
 

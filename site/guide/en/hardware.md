@@ -499,7 +499,9 @@ The service `io.github.broglow.menubar`, registered in
 
 Update this service instead of starting a second `cargo run -- menubar`. Locks prevent
 a second tray instance and stop discovery and the lamp worker from using Bluetooth at
-the same time. When restoring from a snapshot, restore only the affected BroGlow
+the same time. If installation or removal reports an older tray, quit that tray
+from its menu and retry. Leave its lock file in place.
+When restoring from a snapshot, restore only the affected BroGlow
 settings and keep unrelated changes.
 
 ### Install a prebuilt package
