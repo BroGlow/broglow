@@ -472,6 +472,10 @@ impl Popover {
         self.window.is_visible()
     }
 
+    pub fn is_open_or_opening(&self) -> bool {
+        self.pending_show || self.is_visible()
+    }
+
     /// True when the popover was hidden so recently that the current tray
     /// click must be the one that dismissed it (see [`REOPEN_DEBOUNCE`]).
     pub fn just_dismissed(&self) -> bool {

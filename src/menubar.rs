@@ -1,4 +1,5 @@
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -344,8 +345,112 @@ fn build_fallback_menu(show_dashboard: bool) -> anyhow::Result<(Menu, MenuIds)> 
     Ok((menu, ids))
 }
 
+/// Tao drains user events before returning to AppKit. Keep a single wake
+/// queued and do the work at MainEventsCleared, even under continuous writes.
+#[derive(Default)]
+struct TrayRefresh {
+    pending: AtomicU8,
+}
+
+impl TrayRefresh {
+    const STATE: u8 = 1;
+    const LAMP: u8 = 2;
+
+    fn file_changed(&self, ev: &notify::Event, wake: impl FnOnce()) {
+        let changes = if ev.need_rescan() {
+            Self::STATE
+        } else if matches!(
+            ev.kind,
+            EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
+        ) {
+            // Atomic saves also report writes to temporary files. Look at
+            // both ends of a rename, including the final published path.
+            let mut changes = 0;
+            for path in &ev.paths {
+                if path.ends_with("state.json") || path.ends_with("config.json") {
+                    changes |= Self::STATE;
+                } else if path.ends_with("lamp-status.json") {
+                    changes |= Self::LAMP;
+                }
+            }
+            changes
+        } else {
+            return;
+        };
+        if changes != 0 && self.pending.fetch_or(changes, Ordering::Relaxed) == 0 {
+            wake();
+        }
+    }
+
+    fn tick(&self) {
+        self.pending.fetch_or(Self::STATE, Ordering::Relaxed);
+    }
+
+    fn take(&self, popover_open: bool) -> bool {
+        // Clear before reading so a write during the read schedules another pass.
+        let changes = self.pending.swap(0, Ordering::Relaxed);
+        changes & Self::STATE != 0 || (popover_open && changes & Self::LAMP != 0)
+    }
+}
+
+#[cfg(test)]
+mod refresh_tests {
+    use super::*;
+    use notify::event::{CreateKind, ModifyKind, RenameMode};
+
+    #[test]
+    fn atomic_writes_cannot_queue_a_refresh_per_notification_ahead_of_clicks() {
+        let refresh = TrayRefresh::default();
+        let mut wakes = 0;
+        // A single atomic save can generate several events for both names.
+        let temp = notify::Event::new(EventKind::Create(CreateKind::File))
+            .add_path(".state.42.tmp".into());
+        let rename = notify::Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Both)))
+            .add_path(".state.42.tmp".into())
+            .add_path("state.json".into());
+        for _ in 0..100 {
+            refresh.file_changed(&temp, || wakes += 1);
+            refresh.file_changed(&rename, || wakes += 1);
+        }
+        assert_eq!(wakes, 1, "only one wake before macOS can handle input");
+        assert!(refresh.take(false));
+        // Another save while that snapshot is being read must not be lost.
+        refresh.file_changed(&rename, || wakes += 1);
+        assert_eq!(wakes, 2);
+        assert!(refresh.take(false));
+        assert!(!refresh.take(false));
+    }
+
+    #[test]
+    fn lamp_heartbeats_only_refresh_an_open_popover_and_cannot_mask_state_changes() {
+        let refresh = TrayRefresh::default();
+        let changed = |name: &str| {
+            notify::Event::new(EventKind::Modify(ModifyKind::Any)).add_path(name.into())
+        };
+        for name in [
+            ".state.lock",
+            ".state.42.tmp",
+            "lamp-status.42.tmp",
+            "menubar.log",
+        ] {
+            refresh.file_changed(&changed(name), || panic!("irrelevant write"));
+        }
+        let lamp = changed("lamp-status.json");
+        refresh.file_changed(&lamp, || {});
+        assert!(!refresh.take(false));
+        refresh.file_changed(&lamp, || {});
+        assert!(refresh.take(true));
+        refresh.file_changed(&lamp, || {});
+        refresh.file_changed(&changed("config.json"), || panic!("already awake"));
+        assert!(refresh.take(false));
+        refresh.tick();
+        assert!(refresh.take(false));
+        assert!(!refresh.take(true));
+    }
+}
+
 enum UserEvent {
-    StateChanged,
+    Wake,
     /// Periodic re-evaluation. Session state can go stale with no file write to
     /// watch for — a session's Claude Code process can exit without a
     /// SessionEnd hook (window closed, crash, SIGKILL), so `read_display_state`
@@ -623,33 +728,20 @@ pub fn run(_show_on_launch: bool) -> anyhow::Result<()> {
         );
     }
 
+    let refresh = Arc::new(TrayRefresh::default());
+    let watched = Arc::clone(&refresh);
     let proxy_for_watcher = event_loop.create_proxy();
-    thread::spawn(move || {
-        let (tx, rx) = mpsc::channel();
-        let mut watcher =
-            match notify::recommended_watcher(move |res: Result<notify::Event, notify::Error>| {
-                let _ = tx.send(res);
-            }) {
-                Ok(w) => w,
-                Err(_) => return,
-            };
-
-        if let Some(dir) = state::state_file_path().parent() {
-            let _ = std::fs::create_dir_all(dir);
-            let _ = watcher.watch(dir, RecursiveMode::NonRecursive);
-        }
-
-        while let Ok(res) = rx.recv() {
-            if let Ok(ev) = res {
-                if matches!(
-                    ev.kind,
-                    EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
-                ) {
-                    let _ = proxy_for_watcher.send_event(UserEvent::StateChanged);
-                }
-            }
+    let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+        if let Ok(ev) = res {
+            watched.file_changed(&ev, || {
+                let _ = proxy_for_watcher.send_event(UserEvent::Wake);
+            });
         }
     });
+    if let (Ok(watcher), Some(dir)) = (&mut watcher, state::state_file_path().parent()) {
+        let _ = std::fs::create_dir_all(dir);
+        let _ = watcher.watch(dir, RecursiveMode::NonRecursive);
+    }
 
     // Periodic tick so the tray recomputes even when no file event fires — the
     // case that leaves a killed session's light stuck (its process exited
@@ -684,25 +776,37 @@ pub fn run(_show_on_launch: bool) -> anyhow::Result<()> {
             }
         }
 
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
-        if matches!(
-            event,
-            Event::UserEvent(UserEvent::StateChanged | UserEvent::Tick)
-        ) {
-            let visible = config::read_config().show_dashboard_button;
-            if visible != dashboard_visible {
-                if let Ok((menu, new_ids)) = build_fallback_menu(visible) {
-                    if let Some(tray) = tray_holder.as_ref() {
-                        tray.set_menu(Some(Box::new(menu)));
-                    }
-                    ids = new_ids;
-                    dashboard_visible = visible;
-                }
-            }
-        }
-
         match event {
-            Event::UserEvent(UserEvent::StateChanged) => {
+            Event::MainEventsCleared => {
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
+                let popover_open = popover.is_open_or_opening();
+                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+                let popover_open = false;
+                if !refresh.take(popover_open) {
+                    return;
+                }
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
+                {
+                    let visible = config::read_config().show_dashboard_button;
+                    if visible != dashboard_visible {
+                        if let Ok((menu, new_ids)) = build_fallback_menu(visible) {
+                            if let Some(tray) = tray_holder.as_ref() {
+                                tray.set_menu(Some(Box::new(menu)));
+                            }
+                            ids = new_ids;
+                            dashboard_visible = visible;
+                        }
+                    }
+                }
+                // The icon needs statuses only. Load the title index for the
+                // native session menu or a popover that can actually show it.
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
+                let state = if popover_open {
+                    read_display_state()
+                } else {
+                    state::read_hook_state()
+                };
+                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
                 let state = read_display_state();
                 if let Some(tray) = tray_holder.as_ref() {
                     if let Ok(icon) = icon_for_state(&state) {
@@ -710,7 +814,9 @@ pub fn run(_show_on_launch: bool) -> anyhow::Result<()> {
                     }
                 }
                 #[cfg(any(target_os = "macos", target_os = "windows"))]
-                popover.push_state(&state);
+                if popover_open {
+                    popover.push_state(&state);
+                }
                 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
                 if let Ok((menu, new_ids)) = build_menu(&state) {
                     if let Some(tray) = tray_holder.as_ref() {
@@ -762,25 +868,7 @@ pub fn run(_show_on_launch: bool) -> anyhow::Result<()> {
                         }
                     }
                 }
-                let state = read_display_state();
-                if let Some(tray) = tray_holder.as_ref() {
-                    if let Ok(icon) = icon_for_state(&state) {
-                        let _ = tray.set_icon(Some(icon));
-                    }
-                }
-                // Only push to the popover when it's actually on screen —
-                // re-rendering a hidden webview every 5s would be wasted work.
-                #[cfg(any(target_os = "macos", target_os = "windows"))]
-                if popover.is_visible() {
-                    popover.push_state(&state);
-                }
-                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-                if let Ok((menu, new_ids)) = build_menu(&state) {
-                    if let Some(tray) = tray_holder.as_ref() {
-                        tray.set_menu(Some(Box::new(menu)));
-                    }
-                    ids = new_ids;
-                }
+                refresh.tick();
             }
             Event::UserEvent(UserEvent::Menu(ev)) => {
                 if ev.id == ids.open_broglow {
@@ -813,7 +901,9 @@ pub fn run(_show_on_launch: bool) -> anyhow::Result<()> {
                 }
                 // The popover payload embeds the snapshot; refresh it so an
                 // open popover's usage section tracks the readout.
-                popover.push_state(&read_display_state());
+                if popover.is_open_or_opening() {
+                    popover.push_state(&read_display_state());
+                }
             }
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             Event::UserEvent(UserEvent::Tray(TrayIconEvent::Click {
@@ -911,7 +1001,7 @@ pub fn run(_show_on_launch: bool) -> anyhow::Result<()> {
                     .err()
                     .map(|error| format!("Could not save yellow mode: {error}"));
                     // The config write also lands in the watched directory and
-                    // triggers StateChanged, but update directly so the icon
+                    // triggers a refresh, but update directly so the icon
                     // and popover can't lag behind the click.
                     let state = read_display_state();
                     if let Some(tray) = tray_holder.as_ref() {
