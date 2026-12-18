@@ -153,7 +153,7 @@ fn runtime(source: &Source) -> anyhow::Result<Option<RuntimeState>> {
     Ok(crate::terminal::is_alive(runtime.pid).then_some(runtime))
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 struct Snapshot {
     source: String,
     online: bool,
@@ -167,7 +167,7 @@ struct Snapshot {
     provider_sessions: Vec<ProviderSession>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct Thread {
     id: String,
     activity: String,
@@ -182,19 +182,74 @@ struct Thread {
 struct Cache {
     last_attempt: Option<Instant>,
     sources: HashMap<String, CachedSource>,
+    applied: Option<Applied>,
+}
+
+/// Only a successful, complete poll establishes a reusable baseline. A
+/// snooze can end (or the clock can move back) without a new SQLite commit.
+struct Applied {
+    state: crate::state::StateKey,
+    sources: Vec<(String, bool)>,
+    at: DateTime<Utc>,
+}
+
+impl Applied {
+    fn current(&self, snapshots: &[Snapshot], now: DateTime<Utc>) -> bool {
+        self.sources.len() == snapshots.len()
+            && self
+                .sources
+                .iter()
+                .zip(snapshots)
+                .all(|((key, online), snapshot)| {
+                    key == &snapshot.source
+                        && *online == snapshot.online
+                        && snapshot.threads.iter().all(|thread| {
+                            thread
+                                .snoozed_until
+                                .is_none_or(|until| (until > self.at) == (until > now))
+                        })
+                })
+            && std::fs::read_to_string(crate::state::state_file_path()).is_ok_and(|contents| {
+                self.state
+                    .matches(&contents, crate::config::read_config().done_sessions, now)
+            })
+    }
 }
 
 struct CachedSource {
-    stamp: Vec<Option<(u64, SystemTime)>>,
+    stamp: Vec<Option<FileStamp>>,
     snapshot: Snapshot,
 }
 
 static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
 static POLLING: AtomicBool = AtomicBool::new(false);
 
-fn file_stamp(path: &Path) -> Option<(u64, SystemTime)> {
-    let metadata = std::fs::metadata(path).ok()?;
-    Some((metadata.len(), metadata.modified().ok()?))
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: SystemTime,
+    #[cfg(unix)]
+    identity: (u64, u64),
+    #[cfg(not(unix))]
+    created: Option<SystemTime>,
+}
+
+fn file_stamp(path: &Path) -> std::io::Result<Option<FileStamp>> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    let metadata = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    Ok(Some(FileStamp {
+        len: metadata.len(),
+        modified: metadata.modified()?,
+        #[cfg(unix)]
+        identity: (metadata.dev(), metadata.ino()),
+        #[cfg(not(unix))]
+        created: metadata.created().ok(),
+    }))
 }
 
 /// Readers may run on several tray/LED threads. Neither the polling mutex nor
@@ -271,14 +326,17 @@ fn poll_sources() {
         {
             source.bundle = "ru.yandex.t3code";
         }
-        let stamp = [
+        let Ok(stamp) = [
             "statev2.sqlite",
             "statev2.sqlite-wal",
             "environment-id",
             "server-runtime.json",
         ]
+        .into_iter()
         .map(|file| file_stamp(&source.data().join(file)))
-        .to_vec();
+        .collect::<std::io::Result<Vec<_>>>() else {
+            continue;
+        };
         let cached = cache.sources.get(&source.key);
         let unchanged = cached.filter(|cached| cached.stamp == stamp);
         if let Some(cached) = unchanged.filter(|c| c.snapshot.unreadable_threads.is_empty()) {
@@ -292,24 +350,52 @@ fn poll_sources() {
             snapshots.push(snapshot);
         }
     }
-    if snapshots.iter().all(|snapshot| !snapshot.online)
-        && !std::fs::read(crate::state::state_file_path())
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<HookState>(&bytes).ok())
-            .is_some_and(|state| !state.t3_threads.is_empty())
-    {
-        return;
-    }
-    let mut applied = false;
-    let result = crate::hook::try_update_state(|state| {
-        applied = true;
-        let retired = retire_unselected_sources(state, &selected_keys);
-        apply_snapshots(state, &snapshots) || retired
-    });
-    if applied && result.is_ok() {
-        for (key, stamp, snapshot) in queried {
-            cache.sources.insert(key, CachedSource { stamp, snapshot });
+    let complete = snapshots.len() == selected_keys.len();
+    let now = Utc::now();
+    // A WAL write may belong to another part of T3. Compare the entire
+    // projection, including hidden threads and provider IDs, before skipping.
+    let unchanged = complete
+        && queried.iter().all(|(key, _, snapshot)| {
+            cache
+                .sources
+                .get(key)
+                .is_some_and(|old| old.snapshot == *snapshot)
+        })
+        && cache
+            .applied
+            .as_ref()
+            .is_some_and(|last| last.current(&snapshots, now));
+    if !unchanged {
+        cache.applied = None;
+        if snapshots.iter().all(|snapshot| !snapshot.online)
+            && !std::fs::read(crate::state::state_file_path())
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<HookState>(&bytes).ok())
+                .is_some_and(|state| !state.t3_threads.is_empty())
+        {
+            return;
         }
+        // Re-read under the writer lock. A hook may have changed state
+        // since the optimistic comparison, or may still own the lock.
+        let Ok(Some(updated)) = crate::hook::try_update_state(|state| {
+            let retired = retire_unselected_sources(state, &selected_keys);
+            apply_snapshots_at(state, &snapshots, now) || retired
+        }) else {
+            return;
+        };
+        if complete {
+            cache.applied = Some(Applied {
+                state: crate::state::StateKey::new(updated.contents, &updated.state, updated.keep),
+                sources: snapshots
+                    .iter()
+                    .map(|s| (s.source.clone(), s.online))
+                    .collect(),
+                at: now,
+            });
+        }
+    }
+    for (key, stamp, snapshot) in queried {
+        cache.sources.insert(key, CachedSource { stamp, snapshot });
     }
 }
 
@@ -357,10 +443,19 @@ fn read_snapshot_batch(
         provider_sessions: native_sessions(connection)?,
         ..Default::default()
     };
+    // Match T3's partial expression index exactly. Ordering by its leading
+    // columns lets SQLite read settlement from the index without decoding
+    // every historical payload. Older schemas can execute the same SQL.
+    let settlement = "CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.settledOverride') END";
     let mut hidden = connection.prepare(&format!(
         "SELECT thread_id, archived_at, deleted_at IS NOT NULL FROM {PREFIX}threads
          WHERE archived_at IS NOT NULL OR deleted_at IS NOT NULL
-            OR json_extract(payload_json, '$.settledOverride') = 'settled'"
+         UNION ALL
+         SELECT thread_id, NULL, 0 FROM (
+            SELECT thread_id FROM {PREFIX}threads
+            WHERE archived_at IS NULL AND deleted_at IS NULL AND {settlement} = 'settled'
+            ORDER BY updated_at, thread_id
+         )"
     ))?;
     for row in hidden.query_map([], |row| {
         Ok((
@@ -392,8 +487,11 @@ fn read_snapshot_batch(
                      ELSE 0 END
          FROM {PREFIX}threads t
          JOIN projection_projects p ON p.project_id = t.project_id
-         WHERE t.archived_at IS NULL AND t.deleted_at IS NULL
-           AND json_extract(t.payload_json, '$.settledOverride') IS NOT 'settled'
+         WHERE t.thread_id IN (
+             SELECT thread_id FROM {PREFIX}threads
+             WHERE archived_at IS NULL AND deleted_at IS NULL AND {settlement} IS NOT 'settled'
+             ORDER BY updated_at, thread_id
+           )
            AND p.archived_at IS NULL AND p.deleted_at IS NULL
            AND COALESCE(json_extract(t.payload_json, '$.lineage.relationshipToParent'), '') != 'subagent'
            AND COALESCE(json_extract(t.payload_json, '$.lineage.sideChat'), 0) != 1
@@ -1414,6 +1512,25 @@ mod tests {
             .clone()
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn replacement_with_preserved_length_and_mtime_invalidates_the_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("statev2.sqlite");
+        std::fs::write(&path, "old").unwrap();
+        let stamp = file_stamp(&path).unwrap().unwrap();
+        let replacement = dir.path().join("replacement");
+        std::fs::write(&replacement, "new").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_modified(stamp.modified)
+            .unwrap();
+        std::fs::rename(replacement, &path).unwrap();
+        assert_ne!(file_stamp(&path).unwrap().unwrap(), stamp);
+    }
+
     #[test]
     fn lifecycle_and_held_queues_follow_real_work() {
         let (_directory, source, connection) = fixture();
@@ -2224,6 +2341,32 @@ mod tests {
             .is_empty());
         add_run(&connection, "continued", 1, "running", json!({}));
         assert_eq!(status(&connection, &source), Status::Active);
+    }
+
+    #[test]
+    fn settlement_index_and_legacy_schema_produce_the_same_snapshot() {
+        let (_directory, source, db) = fixture();
+        for id in ["settled", "archived", "deleted"] {
+            add_thread(&db, id, json!({"settledOverride":"settled"}));
+        }
+        add_thread(&db, "reopened", json!({"settledOverride":"active"}));
+        db.execute_batch("UPDATE orchestration_v2_projection_threads SET archived_at = 'then' WHERE thread_id IN ('archived','deleted');
+            UPDATE orchestration_v2_projection_threads SET deleted_at = 'later' WHERE thread_id = 'deleted';").unwrap();
+        let baseline = read_snapshot(&db, &source).unwrap();
+        assert_eq!(baseline.threads.len(), 2);
+        assert!(baseline
+            .settled_threads
+            .contains(&format!("{}settled", source.key)));
+        assert!(baseline
+            .archived_threads
+            .contains_key(&format!("{}archived", source.key)));
+        assert!(baseline
+            .deleted_threads
+            .contains(&format!("{}deleted", source.key)));
+        db.execute_batch("CREATE INDEX active_shell ON orchestration_v2_projection_threads(
+            updated_at, thread_id, CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.settledOverride') END)
+            WHERE deleted_at IS NULL AND archived_at IS NULL;").unwrap();
+        assert!(read_snapshot(&db, &source).unwrap() == baseline);
     }
 
     #[test]
@@ -3060,6 +3203,45 @@ mod tests {
             Some(std::process::id()),
             "authoritative server liveness keeps long-running work from stale reaping"
         );
+        let lock_path = crate::config::data_dir().join(".state.lock");
+        std::fs::remove_file(&lock_path).unwrap();
+        allow_refresh();
+        poll_sources();
+        assert!(
+            !lock_path.exists(),
+            "an identical poll must skip the writer"
+        );
+        {
+            let cache = CACHE.lock().unwrap();
+            let cache = cache.as_ref().unwrap();
+            let applied = cache.applied.as_ref().unwrap();
+            let mut view = cache.sources[&source.key].snapshot.clone();
+            let wake = applied.at + chrono::Duration::minutes(1);
+            view.threads[0].snoozed_until = Some(wake);
+            assert!(applied.current(std::slice::from_ref(&view), applied.at));
+            assert!(!applied.current(std::slice::from_ref(&view), wake));
+            view.online = false;
+            assert!(!applied.current(&[view], applied.at));
+        }
+        let mut edited = raw();
+        edited.sessions.get_mut(&id).unwrap().name = Some("different".into());
+        crate::state::write_state_atomic(&edited).unwrap();
+        allow_refresh();
+        poll_sources();
+        assert_eq!(raw().sessions[&id].name.as_deref(), Some("T3 title"));
+        std::fs::remove_file(&lock_path).unwrap();
+        std::fs::write(
+            crate::config::config_file_path(),
+            r#"{"done_sessions":{"keep_days":1,"keep_max":1}}"#,
+        )
+        .unwrap();
+        allow_refresh();
+        poll_sources();
+        assert!(
+            lock_path.exists(),
+            "new retention settings must run cleanup"
+        );
+
         let lock = crate::state::acquire_state_lock().unwrap();
         connection
             .execute(
