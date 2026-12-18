@@ -313,17 +313,28 @@ fn poll_sources() {
     }
 }
 
+fn open_projection(path: &Path) -> rusqlite::Result<Connection> {
+    let connection = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    connection.busy_timeout(Duration::ZERO)?;
+    // With STAT4, binding each new thread ID can recompile even a cached
+    // statement. Keep plans stable for this read-only snapshot connection.
+    connection.set_db_config(
+        rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG,
+        true,
+    )?;
+    Ok(connection)
+}
+
 fn read_source_batch(
     source: &Source,
     unchanged: Option<&Snapshot>,
     offset: usize,
 ) -> anyhow::Result<Snapshot> {
     let path = source.data().join("statev2.sqlite");
-    let mut connection = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    connection.busy_timeout(Duration::ZERO)?;
+    let mut connection = open_projection(&path)?;
     let transaction = connection.transaction()?;
     let snapshot = read_snapshot_batch(&transaction, source, unchanged, offset)?;
     transaction.rollback()?;
@@ -674,6 +685,24 @@ fn read_run(connection: &Connection, thread: &str, active: bool) -> rusqlite::Re
         .optional()
 }
 
+fn waiting_cards(connection: &Connection) -> rusqlite::Result<rusqlite::CachedStatement<'_>> {
+    // Expose all three index keys (thread, type, status) outside the OR.
+    // Otherwise SQLite can walk every turn item just to rule out a card.
+    connection.prepare_cached(&format!(
+        "SELECT i.turn_item_id, i.type, COALESCE(json_extract(i.payload_json, '$.startedAt'), i.updated_at)
+         FROM {PREFIX}turn_items i WHERE i.thread_id = ?1 AND i.node_id IS NOT NULL AND i.status = 'waiting'
+           AND i.type IN ('secret_request', 'link_request')
+           AND ((i.type = 'secret_request' AND EXISTS (
+                 SELECT 1 FROM {PREFIX}runs r WHERE r.run_id = i.run_id
+                   AND r.status IN ('preparing', 'starting', 'running', 'waiting')))
+             OR (i.type = 'link_request' AND NOT EXISTS (
+                 SELECT 1 FROM {PREFIX}messages m WHERE m.thread_id = i.thread_id AND m.role = 'user'
+                   AND json_extract(m.payload_json, '$.createdBy') = 'user'
+                   AND julianday(m.updated_at) > julianday(COALESCE(json_extract(i.payload_json, '$.startedAt'), i.updated_at)))))
+         ORDER BY i.updated_at DESC LIMIT 1"
+    ))
+}
+
 fn thread_facts(connection: &Connection, thread: &str) -> anyhow::Result<Facts> {
     let silent = silent_run("r");
     let idle_prompt = idle_compaction_message("m");
@@ -730,36 +759,29 @@ fn thread_facts(connection: &Connection, thread: &str) -> anyhow::Result<Facts> 
             })
         })
         .optional()?;
-    let card = connection
-        .prepare_cached(&format!(
-                "SELECT i.turn_item_id, i.type, COALESCE(json_extract(i.payload_json, '$.startedAt'), i.updated_at)
-                 FROM {PREFIX}turn_items i WHERE i.thread_id = ?1 AND i.node_id IS NOT NULL AND i.status = 'waiting'
-                   AND ((i.type = 'secret_request' AND EXISTS (
-                         SELECT 1 FROM {PREFIX}runs r WHERE r.run_id = i.run_id
-                           AND r.status IN ('preparing', 'starting', 'running', 'waiting')))
-                     OR (i.type = 'link_request' AND NOT EXISTS (
-                         SELECT 1 FROM {PREFIX}messages m WHERE m.thread_id = i.thread_id AND m.role = 'user'
-                           AND json_extract(m.payload_json, '$.createdBy') = 'user'
-                           AND julianday(m.updated_at) > julianday(COALESCE(json_extract(i.payload_json, '$.startedAt'), i.updated_at)))))
-                 ORDER BY i.updated_at DESC LIMIT 1"
-            ))?
-        .query_row(
-            [thread],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
+    let card = waiting_cards(connection)?
+        .query_row([thread], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
         .optional()?;
-    let message = connection
-        .prepare_cached(&format!(
-                "SELECT m.message_id, m.updated_at FROM {PREFIX}messages m
-                 WHERE m.thread_id = ?1 AND NOT COALESCE({idle_prompt}, 0)
-                   AND NOT EXISTS (SELECT 1 FROM {PREFIX}runs r WHERE r.run_id = m.run_id AND {silent})
-                 ORDER BY m.updated_at DESC LIMIT 1"
-            ))?
-        .query_row(
-            [thread],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
+    // Sort only IDs and timestamps. Checking every message's JSON and its
+    // run before sorting repeatedly reads the entire conversation.
+    let mut candidates = connection.prepare_cached(&format!(
+        "SELECT message_id, updated_at FROM {PREFIX}messages
+         WHERE thread_id = ?1 ORDER BY updated_at DESC"
+    ))?;
+    let mut visible = connection.prepare_cached(&format!(
+        "SELECT NOT COALESCE({idle_prompt}, 0)
+             AND NOT EXISTS (SELECT 1 FROM {PREFIX}runs r WHERE r.run_id = m.run_id AND {silent})
+         FROM {PREFIX}messages m WHERE m.message_id = ?1"
+    ))?;
+    let mut rows = candidates.query([thread])?;
+    let mut message = None;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        if visible.query_row([&id], |row| row.get::<_, bool>(0))? {
+            message = Some((id, row.get(1)?));
+            break;
+        }
+    }
     let item = connection
         .prepare_cached(&format!(
                 "SELECT i.turn_item_id, i.status, i.updated_at FROM {PREFIX}turn_items i
@@ -1426,6 +1448,49 @@ mod tests {
     }
 
     #[test]
+    fn waiting_card_lookup_skips_unrelated_turn_history() {
+        let (_directory, source, db) = fixture();
+        db.execute_batch(
+            "CREATE INDEX by_kind ON orchestration_v2_projection_turn_items(thread_id, type, status);
+             CREATE INDEX by_ordinal ON orchestration_v2_projection_turn_items(thread_id, ordinal, turn_item_id);
+             INSERT INTO orchestration_v2_projection_turn_items VALUES
+                ('card', 'thread', 'run', 'node', 'link_request', 0, 'waiting', '2026-11-06T10:00:00Z', '{}');",
+        )
+        .unwrap();
+        let reader = open_projection(&source.data().join("statev2.sqlite")).unwrap();
+        let steps = || {
+            let mut query = waiting_cards(&reader).unwrap();
+            query.reset_status(rusqlite::StatementStatus::VmStep);
+            let id: String = query.query_row(["thread"], |row| row.get(0)).unwrap();
+            assert_eq!(id, "card");
+            query.get_status(rusqlite::StatementStatus::VmStep)
+        };
+        let before = steps();
+        db.execute_batch(
+            "WITH RECURSIVE items(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM items WHERE n < 4096)
+             INSERT INTO orchestration_v2_projection_turn_items
+             SELECT n, 'thread', 'run', 'node', 'command_execution', n, 'completed', NULL, '{}' FROM items;",
+        )
+        .unwrap();
+        // Count SQLite instructions instead of relying on the speed of the test host.
+        let after = steps();
+        assert!(
+            after < before * 2,
+            "card lookup grew from {before} to {after} steps"
+        );
+
+        // With histogram statistics available, changing the bound thread
+        // must not cause SQLite to recompile the cached statement each time.
+        db.execute_batch("ANALYZE").unwrap();
+        let reader = open_projection(&source.data().join("statev2.sqlite")).unwrap();
+        let mut query = waiting_cards(&reader).unwrap();
+        assert!(query.exists(["thread"]).unwrap());
+        query.reset_status(rusqlite::StatementStatus::RePrepare);
+        assert!(!query.exists(["another"]).unwrap());
+        assert_eq!(query.get_status(rusqlite::StatementStatus::RePrepare), 0);
+    }
+
+    #[test]
     fn pending_input_and_secret_link_cards_clear_on_authoritative_evidence() {
         let (_directory, source, connection) = fixture();
         add_run(&connection, "run", 1, "running", json!({}));
@@ -1546,6 +1611,40 @@ mod tests {
             ).unwrap();
             assert_eq!(status(&connection, &source), Status::Active, "{kind}");
         }
+    }
+
+    #[test]
+    fn latest_message_skips_silent_history_and_keeps_unattached_messages() {
+        let (_directory, _source, db) = fixture();
+        add_run(
+            &db,
+            "compact",
+            1,
+            "completed",
+            json!({"userMessageId":"prompt"}),
+        );
+        db.execute(
+            "INSERT INTO orchestration_v2_projection_messages VALUES
+                ('prompt', 'thread', 'user', ?1, ?2, 'compact'),
+                ('output', 'thread', 'assistant', ?1, '{}', 'compact')",
+            params![
+                LATER,
+                json!({"text":"/compact","idleCompaction":true}).to_string()
+            ],
+        )
+        .unwrap();
+        assert!(thread_facts(&db, "thread").unwrap().message.is_none());
+        db.execute(
+            "INSERT INTO orchestration_v2_projection_messages VALUES
+                ('previous', 'thread', 'assistant', ?1, '{}', NULL),
+                ('oldest', 'thread', 'assistant', '2026-11-06T09:00:00Z', '{}', NULL)",
+            [AT],
+        )
+        .unwrap();
+        assert_eq!(
+            thread_facts(&db, "thread").unwrap().message,
+            Some(("previous".into(), AT.into()))
+        );
     }
 
     #[test]
