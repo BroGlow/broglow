@@ -14,6 +14,22 @@
     return String(n);
   }
 
+  // Date.parse stops at milliseconds. Rust also compares the remaining
+  // fractional digits of RFC 3339 timestamps when ordering sessions.
+  function submillis(iso) {
+    const fraction = /\.(\d+)/.exec(iso)?.[1] || '';
+    return Number(fraction.slice(3, 9).padEnd(6, '0'));
+  }
+
+  function byRecency(a, b) {
+    const first = Date.parse(a.lastUpdated);
+    const second = Date.parse(b.lastUpdated);
+    if (!Number.isFinite(first) || !Number.isFinite(second)) {
+      return Number(Number.isFinite(second)) - Number(Number.isFinite(first));
+    }
+    return second - first || submillis(b.lastUpdated) - submillis(a.lastUpdated);
+  }
+
   function agentMark(agent, showName) {
     const a11y = showName ? ' aria-hidden="true"' : ` role="img" aria-label="${escape(agent.label)}"`;
     return agent.icon
@@ -31,5 +47,5 @@
     return { html: total, label: total };
   }
 
-  return { tokens, agentMark, menuBarUsage };
+  return { tokens, agentMark, menuBarUsage, byRecency };
 });

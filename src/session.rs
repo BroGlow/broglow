@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::collections::HashMap;
 
 use crate::state::{HookState, Status};
@@ -101,30 +102,26 @@ fn status_rank(status: &Status) -> u8 {
     }
 }
 
+fn session_order(s: &DisplaySession) -> (u8, Reverse<Option<chrono::DateTime<chrono::Utc>>>) {
+    (status_rank(&s.status), Reverse(s.last_updated.parse().ok()))
+}
+
 /// Reorder a status-sorted list into project groups: groups ranked by their
 /// most urgent session, then that session's recency (newest first), then the
 /// path for a stable order; sessions without a known directory last. The
 /// stable sort keeps the status-then-recency order inside each group. The
 /// popover's JS applies the same keys.
 pub fn group_by_project(sessions: &mut [DisplaySession]) {
-    let mut best: HashMap<&str, (u8, &str)> = HashMap::new();
+    let mut best = HashMap::new();
     for s in sessions.iter() {
-        let key = (status_rank(&s.status), s.last_updated.as_str());
-        let entry = best.entry(&s.project_path).or_insert(key);
-        if (key.0, std::cmp::Reverse(key.1)) < (entry.0, std::cmp::Reverse(entry.1)) {
-            *entry = key;
-        }
+        let key = session_order(s);
+        let entry = best.entry(s.project_path.clone()).or_insert(key);
+        *entry = key.min(*entry);
     }
-    let best: HashMap<String, (u8, String)> = best
-        .into_iter()
-        .map(|(path, (rank, at))| (path.to_string(), (rank, at.to_string())))
-        .collect();
     sessions.sort_by_cached_key(|s| {
-        let (rank, at) = &best[&s.project_path];
         (
             s.project_path.is_empty(),
-            *rank,
-            std::cmp::Reverse(at.clone()),
+            best[&s.project_path],
             s.project_path.clone(),
         )
     });
@@ -329,13 +326,8 @@ pub fn load_all_sessions(hook_state: &HookState, grouped: bool) -> Vec<DisplaySe
         })
         .collect();
 
-    // Sort: needs_help first, then active, then done; within each by recency
-    result.sort_by(|a, b| {
-        status_rank(&a.status)
-            .cmp(&status_rank(&b.status))
-            .then(b.last_updated.cmp(&a.last_updated))
-            .then(a.session_id.cmp(&b.session_id))
-    });
+    // Break exact ties before capping recent sessions, just like retention.
+    result.sort_by_cached_key(|s| (session_order(s), s.session_id.clone()));
 
     // Keep only the 5 most recent done sessions
     let mut done_count = 0;
@@ -561,6 +553,34 @@ mod tests {
             stored_session(Status::Inactive, "2026-01-01T08:00:00Z", None),
         );
         state
+    }
+
+    #[test]
+    fn mixed_precision_recency_agrees_across_projects_and_retention() {
+        let mut state = HookState::default();
+        for (id, at) in [
+            ("older", "2026-01-01T10:00:00Z"),
+            ("newer", "2026-01-01T10:00:00.810000Z"),
+        ] {
+            state
+                .sessions
+                .insert(id.to_owned(), stored_session(Status::Done, at, Some(id)));
+        }
+        for grouped in [false, true] {
+            assert_eq!(
+                super::load_all_sessions(&state, grouped)[0].session_id,
+                "newer"
+            );
+        }
+        crate::state::prune_done_sessions(
+            &mut state,
+            chrono::Utc::now(),
+            &crate::config::DoneSessions {
+                keep_days: 0,
+                keep_max: 1,
+            },
+        );
+        assert!(state.sessions.contains_key("newer"));
     }
 
     #[test]

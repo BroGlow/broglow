@@ -641,7 +641,7 @@ function render() {
       `<span>No live sessions</span></div>`;
   } else {
     const showAgentNames = state.settings?.showAgentNames !== false;
-    const byRecency = (a, b) => Date.parse(b.lastUpdated) - Date.parse(a.lastUpdated);
+    const { byRecency } = window.BroGlowPresentation;
     const clearPaused = `<button class="pbtn pbtnghost" type="button" id="clearpaused" data-cmd="clear_paused"` +
       ` title="Dismiss all paused sessions until new activity">Clear paused</button>`;
     // A session row; the meta line names the agent and host, then `detail`:

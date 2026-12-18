@@ -6,7 +6,17 @@ import { runInNewContext } from 'node:vm';
 
 const require = createRequire(import.meta.url);
 const { render } = require('../../assets/popover/document.js');
-const { agentMark, tokens, menuBarUsage } = require('../../assets/popover/presentation.js');
+const { agentMark, tokens, menuBarUsage, byRecency } = require('../../assets/popover/presentation.js');
+
+test('session and project recency includes submillisecond precision across UTC offsets', () => {
+  const row = lastUpdated => ({ lastUpdated });
+  const older = row('2026-12-17T00:00:00.000100Z');
+  const newer = row('2026-12-17T01:00:00.0009+01:00');
+  const latest = row('2026-12-17T00:00:00.000900001Z');
+  assert.deepEqual([older, latest, newer].sort(byRecency), [latest, newer, older]);
+  assert.equal(byRecency(older, row('2026-12-17T00:00:00.0001Z')), 0);
+  assert.ok(byRecency(newer, row('2026-12-17T00:00:00Z')) < 0);
+});
 const read = path => readFileSync(new URL(path, import.meta.url), 'utf8');
 const assets = {
   template: read('../../assets/popover.html'),

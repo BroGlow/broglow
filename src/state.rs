@@ -446,14 +446,14 @@ pub fn prune_done_sessions(
         });
     }
     if keep.keep_max > 0 {
-        let mut done: Vec<(&String, &String)> = state
+        let mut done: Vec<_> = state
             .sessions
             .iter()
             .filter(|(_, s)| s.status == Status::Done)
-            .map(|(id, s)| (id, &s.last_updated))
+            .map(|(id, s)| (id, s.last_updated.parse::<DateTime<Utc>>().ok()))
             .collect();
-        // RFC 3339 UTC timestamps sort as strings.
-        done.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+        // Hooks may use different fractional precision or UTC offsets.
+        done.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
         let drop: std::collections::HashSet<String> = done
             .into_iter()
             .skip(usize::from(keep.keep_max))
