@@ -383,7 +383,7 @@ fn render_hint_bar(frame: &mut Frame, app: &App, area: ratatui::layout::Rect) {
     let transient = app
         .status_message
         .as_ref()
-        .filter(|(_, t)| t.elapsed().as_secs() < 4)
+        .filter(|(_, t)| t.elapsed() < crate::app::STATUS_DURATION)
         .map(|(msg, _)| msg.clone());
 
     let line = if let Some(msg) = transient {

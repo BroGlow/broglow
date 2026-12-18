@@ -495,32 +495,41 @@ enum Refresh {
     Lamp,
 }
 
+fn is_write(ev: &notify::Event) -> bool {
+    matches!(
+        ev.kind,
+        EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
+    )
+}
+
+/// Atomic saves report temporary files too. Check both ends of a rename.
+pub(crate) fn sessions_changed(ev: &notify::Event) -> bool {
+    ev.need_rescan()
+        || (is_write(ev)
+            && ev
+                .paths
+                .iter()
+                .any(|path| path.ends_with("state.json") || path.ends_with("config.json")))
+}
+
 impl TrayRefresh {
     const STATE: u8 = 1;
     const LAMP: u8 = 2;
 
     fn file_changed(&self, ev: &notify::Event, wake: impl FnOnce()) {
-        let changes = if ev.need_rescan() {
+        let changes = if sessions_changed(ev) {
             Self::STATE
-        } else if matches!(
-            ev.kind,
-            EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
-        ) {
-            // Atomic saves also report writes to temporary files. Look at
-            // both ends of a rename, including the final published path.
-            let mut changes = 0;
-            for path in &ev.paths {
-                if path.ends_with("state.json") || path.ends_with("config.json") {
-                    changes |= Self::STATE;
-                } else if path.ends_with("lamp-status.json") {
-                    changes |= Self::LAMP;
-                }
-            }
-            changes
+        } else if is_write(ev)
+            && ev
+                .paths
+                .iter()
+                .any(|path| path.ends_with("lamp-status.json"))
+        {
+            Self::LAMP
         } else {
             return;
         };
-        if changes != 0 && self.pending.fetch_or(changes, Ordering::Relaxed) == 0 {
+        if self.pending.fetch_or(changes, Ordering::Relaxed) == 0 {
             wake();
         }
     }

@@ -3,20 +3,18 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
-use notify::{EventKind, RecursiveMode, Watcher};
+use notify::{RecursiveMode, Watcher};
 use ratatui::{backend::CrosstermBackend, widgets::TableState, Terminal};
 
 use crate::config;
 use crate::led;
-use crate::menubar;
+use crate::menubar::{self, sessions_changed};
 use crate::notification::send_notification;
 use crate::session::{load_all_sessions, DisplaySession};
 use crate::state::{self, read_display_state, Status};
 use crate::ui;
 
-enum AppEvent {
-    FileChanged,
-}
+pub(crate) const STATUS_DURATION: Duration = Duration::from_secs(4);
 
 pub struct App {
     pub sessions: Vec<DisplaySession>,
@@ -289,19 +287,13 @@ impl App {
         &mut self,
         terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
     ) -> anyhow::Result<()> {
-        let (tx, rx) = mpsc::channel::<AppEvent>();
-
-        // Set up file watcher
-        let tx_watcher = tx.clone();
+        // A refresh reads the latest published state. One outstanding
+        // notification covers any burst before the next input poll.
+        let (tx, rx) = mpsc::sync_channel(1);
         let mut watcher =
-            notify::recommended_watcher(move |res: Result<notify::Event, notify::Error>| {
-                if let Ok(event) = res {
-                    match event.kind {
-                        EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_) => {
-                            let _ = tx_watcher.send(AppEvent::FileChanged);
-                        }
-                        _ => {}
-                    }
+            notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+                if res.as_ref().is_ok_and(sessions_changed) {
+                    let _ = tx.try_send(());
                 }
             })?;
 
@@ -313,52 +305,51 @@ impl App {
             }
         }
 
-        // Watch projects directory
-        let projects_dir = crate::harness::claude::projects_dir();
-        if projects_dir.exists() {
-            let _ = watcher.watch(&projects_dir, RecursiveMode::Recursive);
-        }
-
         let mut last_refresh = Instant::now();
         let refresh_interval = Duration::from_secs(5);
 
         let mut last_led_check = Instant::now();
         let led_check_interval = Duration::from_secs(3);
 
+        terminal.draw(|f| ui::render(f, self))?;
         loop {
-            terminal.draw(|f| ui::render(f, self))?;
+            let mut redraw = false;
+            if event::poll(Duration::from_millis(250))? {
+                match event::read()? {
+                    Event::Key(key) if key.kind == KeyEventKind::Press => {
+                        self.handle_key(key.code);
+                        if self.should_quit {
+                            break;
+                        }
+                        redraw = true;
+                    }
+                    Event::Resize(..) | Event::FocusGained => redraw = true,
+                    _ => {}
+                }
+            }
 
-            // Pick up CLI selections and the worker's actual connection result.
+            // Refresh the worker independently of session file changes.
             if last_led_check.elapsed() >= led_check_interval {
                 self.refresh_led();
                 self.tray_running = menubar::is_running();
                 last_led_check = Instant::now();
+                redraw = true;
             }
-
-            // Poll for events with 250ms timeout
-            if event::poll(Duration::from_millis(250))? {
-                if let Event::Key(key) = event::read()? {
-                    if key.kind == KeyEventKind::Press {
-                        self.handle_key(key.code);
-                    }
-                }
-            }
-
-            // Check for file change events (non-blocking drain)
-            let mut file_changed = false;
-            while let Ok(event) = rx.try_recv() {
-                if matches!(event, AppEvent::FileChanged) {
-                    file_changed = true;
-                }
-            }
-
-            if file_changed || last_refresh.elapsed() >= refresh_interval {
+            if rx.try_recv().is_ok() || last_refresh.elapsed() >= refresh_interval {
                 self.reload_data();
                 last_refresh = Instant::now();
+                redraw = true;
             }
-
-            if self.should_quit {
-                break;
+            if self
+                .status_message
+                .as_ref()
+                .is_some_and(|(_, set)| set.elapsed() >= STATUS_DURATION)
+            {
+                self.status_message = None;
+                redraw = true;
+            }
+            if redraw {
+                terminal.draw(|f| ui::render(f, self))?;
             }
         }
 
@@ -372,6 +363,31 @@ impl App {
 mod tests {
     use super::*;
     use ratatui::backend::TestBackend;
+
+    #[test]
+    fn dashboard_only_reloads_for_published_inputs() {
+        use notify::event::{ModifyKind, RenameMode};
+        use notify::EventKind;
+        let changed = |name: &str| {
+            notify::Event::new(EventKind::Modify(ModifyKind::Any)).add_path(name.into())
+        };
+        for path in [
+            ".state.lock",
+            ".state.1.tmp",
+            "lamp-status.json",
+            "menubar.log",
+        ] {
+            assert!(!sessions_changed(&changed(path)), "{path}");
+        }
+        let rename = notify::Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Both)))
+            .add_path(".state.1.tmp".into())
+            .add_path("state.json".into());
+        assert!(sessions_changed(&rename));
+        assert!(sessions_changed(&changed("config.json")));
+        assert!(sessions_changed(
+            &notify::Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan)
+        ));
+    }
 
     fn app() -> App {
         App {
