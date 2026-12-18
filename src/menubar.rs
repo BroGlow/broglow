@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::Duration;
 
@@ -32,10 +32,15 @@ pub(crate) const ICON_YELLOW: &[u8] = include_bytes!("../assets/icons/broglow-ye
 pub(crate) const ICON_RED: &[u8] = include_bytes!("../assets/icons/broglow-red.png");
 pub(crate) const ICON_NONE: &[u8] = include_bytes!("../assets/icons/broglow-none.png");
 
-/// Tray icon for the current hook state, resolving inactive-vs-active through
-/// the user's yellow-mode setting.
-fn icon_for_state(state: &HookState) -> anyhow::Result<Icon> {
-    icon_for(aggregate(state, config::read_config().yellow_mode))
+fn update_icon(tray: &tray_icon::TrayIcon, current: &mut Aggregate, state: &HookState) {
+    let next = aggregate(state, config::read_config().yellow_mode);
+    if next != *current {
+        if let Ok(icon) = icon_for(next) {
+            if tray.set_icon(Some(icon)).is_ok() {
+                *current = next;
+            }
+        }
+    }
 }
 
 fn icon_for(agg: Aggregate) -> anyhow::Result<Icon> {
@@ -352,6 +357,12 @@ struct TrayRefresh {
     pending: AtomicU8,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Refresh {
+    Sessions,
+    Lamp,
+}
+
 impl TrayRefresh {
     const STATE: u8 = 1;
     const LAMP: u8 = 2;
@@ -382,14 +393,47 @@ impl TrayRefresh {
         }
     }
 
-    fn tick(&self) {
+    fn request_sessions(&self) {
         self.pending.fetch_or(Self::STATE, Ordering::Relaxed);
     }
 
-    fn take(&self, popover_open: bool) -> bool {
+    fn take(&self, popover_open: bool) -> Option<Refresh> {
         // Clear before reading so a write during the read schedules another pass.
         let changes = self.pending.swap(0, Ordering::Relaxed);
-        changes & Self::STATE != 0 || (popover_open && changes & Self::LAMP != 0)
+        if changes & Self::STATE != 0 {
+            Some(Refresh::Sessions)
+        } else if popover_open && changes & Self::LAMP != 0 {
+            Some(Refresh::Lamp)
+        } else {
+            None
+        }
+    }
+}
+
+/// One reader preserves snapshot order. A busy reader only needs a single
+/// follow-up request, regardless of how many changes arrive in the meantime.
+struct SessionReader(mpsc::SyncSender<()>);
+
+impl SessionReader {
+    fn start(
+        read: impl Fn() -> HookState + Send + 'static,
+        deliver: impl Fn(Box<HookState>) -> bool + Send + 'static,
+    ) -> std::io::Result<Self> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        thread::Builder::new()
+            .name("broglow-sessions".into())
+            .spawn(move || {
+                while rx.recv().is_ok() {
+                    if !deliver(Box::new(read())) {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self(tx))
+    }
+
+    fn request(&self) {
+        let _ = self.0.try_send(());
     }
 }
 
@@ -413,12 +457,12 @@ mod refresh_tests {
             refresh.file_changed(&rename, || wakes += 1);
         }
         assert_eq!(wakes, 1, "only one wake before macOS can handle input");
-        assert!(refresh.take(false));
+        assert_eq!(refresh.take(false), Some(Refresh::Sessions));
         // Another save while that snapshot is being read must not be lost.
         refresh.file_changed(&rename, || wakes += 1);
         assert_eq!(wakes, 2);
-        assert!(refresh.take(false));
-        assert!(!refresh.take(false));
+        assert_eq!(refresh.take(false), Some(Refresh::Sessions));
+        assert_eq!(refresh.take(false), None);
     }
 
     #[test]
@@ -437,20 +481,81 @@ mod refresh_tests {
         }
         let lamp = changed("lamp-status.json");
         refresh.file_changed(&lamp, || {});
-        assert!(!refresh.take(false));
+        assert_eq!(refresh.take(false), None);
         refresh.file_changed(&lamp, || {});
-        assert!(refresh.take(true));
+        assert_eq!(refresh.take(true), Some(Refresh::Lamp));
         refresh.file_changed(&lamp, || {});
         refresh.file_changed(&changed("config.json"), || panic!("already awake"));
-        assert!(refresh.take(false));
-        refresh.tick();
-        assert!(refresh.take(false));
-        assert!(!refresh.take(true));
+        assert_eq!(refresh.take(false), Some(Refresh::Sessions));
+        refresh.request_sessions();
+        assert_eq!(refresh.take(false), Some(Refresh::Sessions));
+        assert_eq!(refresh.take(true), None);
+    }
+
+    #[test]
+    fn missed_notifications_and_removals_recheck_sessions() {
+        let refresh = TrayRefresh::default();
+        let mut wakes = 0;
+        for event in [
+            notify::Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan),
+            notify::Event::new(EventKind::Remove(notify::event::RemoveKind::File))
+                .add_path("state.json".into()),
+        ] {
+            refresh.file_changed(&event, || wakes += 1);
+            assert_eq!(refresh.take(false), Some(Refresh::Sessions));
+        }
+        assert_eq!(wakes, 2);
+    }
+
+    #[test]
+    fn slow_session_read_leaves_input_free_and_keeps_one_follow_up() {
+        let (started, reads) = mpsc::channel();
+        let (release, stalled) = mpsc::channel();
+        let (publish, snapshots) = mpsc::channel();
+        let timeout = Duration::from_secs(3);
+        let reader = SessionReader::start(
+            move || {
+                started.send(thread::current().id()).unwrap();
+                stalled
+                    .recv_timeout(timeout)
+                    .expect("reader was not released")
+            },
+            move |state| publish.send(state).is_ok(),
+        )
+        .unwrap();
+        reader.request();
+        assert_ne!(reads.recv_timeout(timeout).unwrap(), thread::current().id());
+        // Hold the first read across many event-loop passes. The UI must
+        // finish all requests without waiting on the worker or growing a queue.
+        for _ in 0..10_000 {
+            reader.request();
+        }
+        drop(reader);
+        release.send(HookState::default()).unwrap();
+        let mut latest = HookState::default();
+        latest.codex_side_chats.insert("latest".into());
+        release.send(latest).unwrap();
+        assert!(snapshots
+            .recv_timeout(timeout)
+            .unwrap()
+            .codex_side_chats
+            .is_empty());
+        assert!(snapshots
+            .recv_timeout(timeout)
+            .unwrap()
+            .codex_side_chats
+            .contains("latest"));
+        reads.recv_timeout(timeout).unwrap();
+        assert_eq!(
+            reads.recv_timeout(timeout),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
     }
 }
 
 enum UserEvent {
     Wake,
+    Sessions(Box<HookState>),
     /// Periodic re-evaluation. Session state can go stale with no file write to
     /// watch for — a session's Claude Code process can exit without a
     /// SessionEnd hook (window closed, crash, SIGKILL), so `read_display_state`
@@ -491,7 +596,7 @@ fn start_lamp_setup(
         return;
     }
     popover.setup_busy = true;
-    popover.push_state(&read_display_state());
+    popover.push_state();
     let proxy = proxy.clone();
     thread::spawn(move || {
         let error = crate::ble::pair_from_app(mode).err().map(|e| e.to_string());
@@ -537,7 +642,7 @@ fn start_update_check(popover: &mut Popover, proxy: &tao::event_loop::EventLoopP
         return;
     }
     popover.update.checking = true;
-    popover.push_state(&read_display_state());
+    popover.push_state();
     let proxy = proxy.clone();
     thread::spawn(move || {
         let result = crate::update::check().map_err(|error| format!("{error:#}"));
@@ -638,19 +743,23 @@ pub fn run(_show_on_launch: bool) -> anyhow::Result<()> {
     // worker and acquires its lease before identifying a newly attached board.
     thread::spawn(|| crate::led::run_daemon());
 
-    let initial_state = read_display_state();
+    let proxy = event_loop.create_proxy();
+    let reader = SessionReader::start(read_display_state, move |state| {
+        proxy.send_event(UserEvent::Sessions(state)).is_ok()
+    })?;
+    reader.request();
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     let mut dashboard_visible = config::read_config().show_dashboard_button;
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     let (menu, mut ids) = build_fallback_menu(dashboard_visible)?;
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let (menu, mut ids) = build_menu(&initial_state)?;
+    let (menu, mut ids) = build_menu(&HookState::default())?;
 
     #[allow(unused_mut)]
     let mut tray_builder = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
-        .with_icon(icon_for_state(&initial_state)?)
+        .with_icon(icon_for(Aggregate::None)?)
         .with_tooltip("BroGlow");
     // Left click opens the popover; the native menu stays on right click.
     #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -719,13 +828,10 @@ pub fn run(_show_on_launch: bool) -> anyhow::Result<()> {
             // like a real tray icon.
             f64::from(unsafe { GetSystemMetrics(1) }) - 48.0
         };
-        popover.open_at(
-            tray_icon::Rect {
-                position: tao::dpi::PhysicalPosition::new(1200.0, anchor_y),
-                size: tao::dpi::PhysicalSize::new(48, 48),
-            },
-            &initial_state,
-        );
+        popover.open_at(tray_icon::Rect {
+            position: tao::dpi::PhysicalPosition::new(1200.0, anchor_y),
+            size: tao::dpi::PhysicalSize::new(48, 48),
+        });
     }
 
     let refresh = Arc::new(TrayRefresh::default());
@@ -755,6 +861,7 @@ pub fn run(_show_on_launch: bool) -> anyhow::Result<()> {
         }
     });
 
+    let mut current_icon = Aggregate::None;
     let mut tray_holder = Some(tray);
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     let setup_proxy = event_loop.create_proxy();
@@ -772,7 +879,8 @@ pub fn run(_show_on_launch: bool) -> anyhow::Result<()> {
             || (_show_on_launch && matches!(event, Event::NewEvents(tao::event::StartCause::Init)))
         {
             if let Some(rect) = tray_holder.as_ref().and_then(|tray| tray.rect()) {
-                popover.open_at(rect, &read_display_state());
+                popover.open_at(rect);
+                refresh.request_sessions();
             }
         }
 
@@ -782,9 +890,16 @@ pub fn run(_show_on_launch: bool) -> anyhow::Result<()> {
                 let popover_open = popover.is_open_or_opening();
                 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
                 let popover_open = false;
-                if !refresh.take(popover_open) {
-                    return;
+                match refresh.take(popover_open) {
+                    Some(Refresh::Sessions) => reader.request(),
+                    Some(Refresh::Lamp) => {
+                        #[cfg(any(target_os = "macos", target_os = "windows"))]
+                        popover.push_state();
+                    }
+                    None => {}
                 }
+            }
+            Event::UserEvent(UserEvent::Sessions(state)) => {
                 #[cfg(any(target_os = "macos", target_os = "windows"))]
                 {
                     let visible = config::read_config().show_dashboard_button;
@@ -798,24 +913,15 @@ pub fn run(_show_on_launch: bool) -> anyhow::Result<()> {
                         }
                     }
                 }
-                // The icon needs statuses only. Load the title index for the
-                // native session menu or a popover that can actually show it.
-                #[cfg(any(target_os = "macos", target_os = "windows"))]
-                let state = if popover_open {
-                    read_display_state()
-                } else {
-                    state::read_hook_state()
-                };
-                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-                let state = read_display_state();
                 if let Some(tray) = tray_holder.as_ref() {
-                    if let Ok(icon) = icon_for_state(&state) {
-                        let _ = tray.set_icon(Some(icon));
-                    }
+                    update_icon(tray, &mut current_icon, &state);
                 }
                 #[cfg(any(target_os = "macos", target_os = "windows"))]
-                if popover_open {
-                    popover.push_state(&state);
+                {
+                    popover.state = state;
+                    if popover.is_open_or_opening() {
+                        popover.push_state();
+                    }
                 }
                 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
                 if let Ok((menu, new_ids)) = build_menu(&state) {
@@ -868,7 +974,7 @@ pub fn run(_show_on_launch: bool) -> anyhow::Result<()> {
                         }
                     }
                 }
-                refresh.tick();
+                refresh.request_sessions();
             }
             Event::UserEvent(UserEvent::Menu(ev)) => {
                 if ev.id == ids.open_broglow {
@@ -879,10 +985,9 @@ pub fn run(_show_on_launch: bool) -> anyhow::Result<()> {
                 } else {
                     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
                     if let Some((_, sid)) = ids.sessions.iter().find(|(mid, _)| *mid == ev.id) {
-                        let session = read_display_state().sessions.get(sid).cloned();
                         let sid = sid.clone();
                         thread::spawn(move || {
-                            if let Some(s) = session {
+                            if let Some(s) = read_display_state().sessions.get(&sid) {
                                 let _ = crate::terminal::focus(
                                     &sid,
                                     s.harness.as_deref(),
@@ -902,7 +1007,7 @@ pub fn run(_show_on_launch: bool) -> anyhow::Result<()> {
                 // The popover payload embeds the snapshot; refresh it so an
                 // open popover's usage section tracks the readout.
                 if popover.is_open_or_opening() {
-                    popover.push_state(&read_display_state());
+                    popover.push_state();
                 }
             }
             #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -915,7 +1020,8 @@ pub fn run(_show_on_launch: bool) -> anyhow::Result<()> {
                 if popover.is_visible() {
                     popover.hide();
                 } else if !popover.just_dismissed() {
-                    popover.open_at(rect, &read_display_state());
+                    popover.open_at(rect);
+                    refresh.request_sessions();
                 }
             }
             #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -959,12 +1065,11 @@ pub fn run(_show_on_launch: bool) -> anyhow::Result<()> {
                 | PopoverMsg::SetLampBrightness { .. }
                 | PopoverMsg::PreviewBrightness { .. }
                     if popover.setup_busy || popover.flash_busy => {}
-                PopoverMsg::Ready => popover.push_state(&read_display_state()),
+                PopoverMsg::Ready => popover.push_state(),
                 PopoverMsg::Resize { height, dpr } => popover.on_resize(height, dpr),
                 PopoverMsg::Focus { id } => {
                     popover.hide();
-                    let state = read_display_state();
-                    focus_session(&id, state.sessions.get(&id));
+                    focus_session(&id, popover.state.sessions.get(&id));
                 }
                 PopoverMsg::ClearSession { .. } | PopoverMsg::ClearPaused => {
                     let result = if let PopoverMsg::ClearSession { id } = msg {
@@ -975,13 +1080,7 @@ pub fn run(_show_on_launch: bool) -> anyhow::Result<()> {
                     let error = result
                         .err()
                         .map(|error| format!("Could not dismiss sessions: {error}"));
-                    let state = read_display_state();
-                    if let Some(tray) = tray_holder.as_ref() {
-                        if let Ok(icon) = icon_for_state(&state) {
-                            let _ = tray.set_icon(Some(icon));
-                        }
-                    }
-                    popover.push_state(&state);
+                    refresh.request_sessions();
                     popover.config_action_result(error);
                 }
                 PopoverMsg::Dashboard => {
@@ -1003,34 +1102,31 @@ pub fn run(_show_on_launch: bool) -> anyhow::Result<()> {
                     // The config write also lands in the watched directory and
                     // triggers a refresh, but update directly so the icon
                     // and popover can't lag behind the click.
-                    let state = read_display_state();
                     if let Some(tray) = tray_holder.as_ref() {
-                        if let Ok(icon) = icon_for_state(&state) {
-                            let _ = tray.set_icon(Some(icon));
-                        }
+                        update_icon(tray, &mut current_icon, &popover.state);
                     }
-                    popover.push_state(&state);
+                    popover.push_state();
                     popover.config_action_result(error);
                 }
                 PopoverMsg::SetDashboardButton { enabled } => {
                     let error = config::set_dashboard_button(enabled)
                         .err()
                         .map(|error| format!("Could not save Dashboard setting: {error}"));
-                    popover.push_state(&read_display_state());
+                    popover.push_state();
                     popover.config_action_result(error);
                 }
                 PopoverMsg::SetAgentNames { enabled } => {
                     let error = config::set_agent_names(enabled)
                         .err()
                         .map(|error| format!("Could not save agent name setting: {error}"));
-                    popover.push_state(&read_display_state());
+                    popover.push_state();
                     popover.config_action_result(error);
                 }
                 PopoverMsg::SetGroupByProject { enabled } => {
                     let error = config::set_group_by_project(enabled)
                         .err()
                         .map(|error| format!("Could not save project grouping: {error}"));
-                    popover.push_state(&read_display_state());
+                    popover.push_state();
                     popover.config_action_result(error);
                 }
                 PopoverMsg::SetPopoverReset { enabled } => {
@@ -1040,7 +1136,7 @@ pub fn run(_show_on_launch: bool) -> anyhow::Result<()> {
                     })
                     .err()
                     .map(|error| format!("Could not save popover reset setting: {error}"));
-                    popover.push_state(&read_display_state());
+                    popover.push_state();
                     popover.config_action_result(error);
                 }
                 PopoverMsg::SetPopoverResetMinutes { minutes } => {
@@ -1050,7 +1146,7 @@ pub fn run(_show_on_launch: bool) -> anyhow::Result<()> {
                     })
                     .err()
                     .map(|error| format!("Could not save popover reset timeout: {error}"));
-                    popover.push_state(&read_display_state());
+                    popover.push_state();
                     popover.config_action_result(error);
                 }
                 PopoverMsg::SetAutoAddForgottenUsb { enabled } => {
@@ -1060,7 +1156,7 @@ pub fn run(_show_on_launch: bool) -> anyhow::Result<()> {
                     })
                     .err()
                     .map(|error| format!("Could not save USB lamp setting: {error}"));
-                    popover.push_state(&read_display_state());
+                    popover.push_state();
                     popover.config_action_result(error);
                 }
                 PopoverMsg::SetUsage { enabled } => {
@@ -1077,7 +1173,7 @@ pub fn run(_show_on_launch: bool) -> anyhow::Result<()> {
                     if let Some(tray) = tray_holder.as_ref() {
                         apply_readout(tray);
                     }
-                    popover.push_state(&read_display_state());
+                    popover.push_state();
                     popover.config_action_result(error);
                 }
                 PopoverMsg::SetCheckUpdatesOnStartup { enabled } => {
@@ -1087,7 +1183,7 @@ pub fn run(_show_on_launch: bool) -> anyhow::Result<()> {
                     })
                     .err()
                     .map(|error| format!("Could not save update-check setting: {error}"));
-                    popover.push_state(&read_display_state());
+                    popover.push_state();
                     popover.config_action_result(error);
                 }
                 PopoverMsg::CheckUpdates => start_update_check(&mut popover, &setup_proxy),
@@ -1099,7 +1195,7 @@ pub fn run(_show_on_launch: bool) -> anyhow::Result<()> {
                             .map(|error| format!("Could not start the Homebrew upgrade: {error:#}")),
                         None => Some("This BroGlow was not installed with Homebrew; download the release instead.".into()),
                     };
-                    popover.push_state(&read_display_state());
+                    popover.push_state();
                     popover.config_action_result(error);
                 }
                 PopoverMsg::OpenReleaseNotes => {
@@ -1124,7 +1220,7 @@ pub fn run(_show_on_launch: bool) -> anyhow::Result<()> {
                     if let Some(tray) = tray_holder.as_ref() {
                         apply_readout(tray);
                     }
-                    popover.push_state(&read_display_state());
+                    popover.push_state();
                     popover.config_action_result(error);
                 }
                 PopoverMsg::SetLed { enabled } => {
@@ -1137,21 +1233,21 @@ pub fn run(_show_on_launch: bool) -> anyhow::Result<()> {
                     // The LED daemon thread re-reads config on its own poll and
                     // (dis)connects within a couple of seconds; refresh the
                     // popover now so the footer indicator flips immediately.
-                    popover.push_state(&read_display_state());
+                    popover.push_state();
                     popover.config_action_result(error);
                 }
                 PopoverMsg::ForgetLamp { id } => {
                     let error = crate::ble::command(crate::ble::BleCommand::Remove { id })
                         .err()
                         .map(|error| format!("Could not forget lamp: {error}"));
-                    popover.push_state(&read_display_state());
+                    popover.push_state();
                     popover.config_action_result(error);
                 }
                 PopoverMsg::RenameLamp { id, name } => {
                     let error = crate::ble::command(crate::ble::BleCommand::Rename { id, name })
                         .err()
                         .map(|error| format!("Could not save lamp name: {error}"));
-                    popover.push_state(&read_display_state());
+                    popover.push_state();
                     popover.config_action_result(error);
                 }
                 PopoverMsg::IdentifyLamp { id } => {
@@ -1167,7 +1263,7 @@ pub fn run(_show_on_launch: bool) -> anyhow::Result<()> {
                     })
                     .err()
                     .map(|error| format!("Could not save light brightness: {error}"));
-                    popover.push_state(&read_display_state());
+                    popover.push_state();
                     popover.config_action_result(error);
                 }
                 PopoverMsg::SetLampBrightness { id, percent } => {
@@ -1177,7 +1273,7 @@ pub fn run(_show_on_launch: bool) -> anyhow::Result<()> {
                     })
                     .err()
                     .map(|error| format!("Could not save lamp brightness: {error}"));
-                    popover.push_state(&read_display_state());
+                    popover.push_state();
                     popover.config_action_result(error);
                 }
                 PopoverMsg::PreviewBrightness { id, percent } => {

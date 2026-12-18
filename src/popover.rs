@@ -373,6 +373,9 @@ struct StatePayload<'a> {
 }
 
 pub struct Popover {
+    /// Last completed snapshot. Opening the popover must never wait for the
+    /// session reader, even if a transcript or title index is slow.
+    pub(crate) state: Box<HookState>,
     pub(crate) setup_busy: bool,
     /// A firmware write is in progress; USB setup and lamp edits wait for it.
     pub(crate) flash_busy: bool,
@@ -444,6 +447,7 @@ impl Popover {
         unlock_frame_rate(&webview);
 
         Ok(Self {
+            state: Box::default(),
             setup_busy: false,
             flash_busy: false,
             flash_progress: 0,
@@ -484,13 +488,13 @@ impl Popover {
     }
 
     /// Anchor to the tray icon and show once the page reports its height.
-    pub fn open_at(&mut self, anchor: Rect, state: &HookState) {
+    pub fn open_at(&mut self, anchor: Rect) {
         let cfg = config::read_config();
         let reset_navigation =
             !self.is_visible() && should_reset_navigation(self.closed_at, SystemTime::now(), &cfg);
         self.anchor = Some(anchor);
         self.pending_show = true;
-        self.render_state(state, &cfg, reset_navigation);
+        self.render_state(&cfg, reset_navigation);
     }
 
     pub fn hide(&mut self) {
@@ -514,15 +518,15 @@ impl Popover {
         self.hide();
     }
 
-    /// Re-render the page from fresh hook state. If the popover is open (or
+    /// Re-render the page from the latest snapshot. If the popover is open (or
     /// opening), the page answers with a Resize that re-applies geometry.
-    pub fn push_state(&self, state: &HookState) {
-        self.render_state(state, &config::read_config(), false);
+    pub fn push_state(&self) {
+        self.render_state(&config::read_config(), false);
     }
 
-    fn render_state(&self, state: &HookState, cfg: &config::Config, reset_navigation: bool) {
+    fn render_state(&self, cfg: &config::Config, reset_navigation: bool) {
         let payload = build_payload(
-            state,
+            &self.state,
             self.setup_busy,
             (self.flash_busy, self.flash_progress),
             self.usb_lamp.as_ref(),
@@ -544,7 +548,7 @@ impl Popover {
     pub fn firmware_started(&mut self) {
         self.flash_busy = true;
         self.flash_progress = 0;
-        self.push_state(&crate::state::read_display_state());
+        self.push_state();
     }
 
     pub fn firmware_progress(&mut self, done: usize, total: usize) {
@@ -557,7 +561,7 @@ impl Popover {
 
     pub fn set_usb_lamp(&mut self, lamp: Option<UsbLamp>) {
         self.usb_lamp = lamp;
-        self.push_state(&crate::state::read_display_state());
+        self.push_state();
     }
 
     /// The update check answered; a failure only clears "checking".
@@ -571,14 +575,14 @@ impl Popover {
             }
             Err(error) => self.update.error = Some(error),
         }
-        self.push_state(&crate::state::read_display_state());
+        self.push_state();
     }
 
     /// `Ok` is the outcome text; `Err` the failure. Both end the busy state.
     pub fn firmware_result(&mut self, result: Result<String, String>) {
         self.flash_busy = false;
         self.usb_lamp = None; // The version changed; let the next tick re-probe.
-        self.push_state(&crate::state::read_display_state());
+        self.push_state();
         let (message, error) = match &result {
             Ok(message) => (message.as_str(), None),
             Err(error) => ("", Some(error.as_str())),
@@ -592,7 +596,7 @@ impl Popover {
 
     pub fn lamp_setup_result(&mut self, error: Option<String>) {
         self.setup_busy = false;
-        self.push_state(&crate::state::read_display_state());
+        self.push_state();
         let error = serde_json::to_string(&error).expect("serialize setup error");
         let _ = self
             .webview
