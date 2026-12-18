@@ -38,24 +38,27 @@ enum LoadedState {
 /// `true`. The lock is held for the whole span and released when this returns.
 /// If locking fails, skip this update rather than risk clobbering another writer.
 pub(crate) fn update_state(mutate: impl FnOnce(&mut HookState) -> bool) -> anyhow::Result<()> {
-    update_state_with_lock(acquire_state_lock(), mutate)
+    update_state_with_lock(acquire_state_lock(), mutate).map(drop)
 }
 
-/// A display refresh must not wait for another writer; the next refresh retries.
-pub(crate) fn try_update_state(mutate: impl FnOnce(&mut HookState) -> bool) -> anyhow::Result<()> {
+/// Return the snapshot read under the writer lock, including any saved changes.
+/// Readers can use it directly and retry on the next poll if the lock was busy.
+pub(crate) fn try_update_state(
+    mutate: impl FnOnce(&mut HookState) -> bool,
+) -> anyhow::Result<Option<HookState>> {
     update_state_with_lock(crate::state::try_acquire_state_lock(), mutate)
 }
 
 fn update_state_with_lock(
     lock: Option<File>,
     mutate: impl FnOnce(&mut HookState) -> bool,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<HookState>> {
     let Some(_lock) = lock else {
-        return Ok(());
+        return Ok(None);
     };
     let mut state = match read_state_raw() {
         LoadedState::Fresh(s) | LoadedState::Ok(s) => s,
-        LoadedState::Unreadable => return Ok(()),
+        LoadedState::Unreadable => return Ok(None),
     };
     let changed = mutate(&mut state);
     let approval_count = state.codex_approvals.len();
@@ -93,7 +96,7 @@ fn update_state_with_lock(
     {
         write_state_atomic(&state)?;
     }
-    Ok(())
+    Ok(Some(state))
 }
 
 #[cfg(all(test, unix))]
@@ -1109,12 +1112,12 @@ pub fn run_codex_hook() -> anyhow::Result<()> {
     };
 
     // Codex's own thread title, when it has one — resolved at turn boundaries
-    // only (the index is tiny, but Pre/PostToolUse fire constantly).
+    // only. Pre/PostToolUse fire constantly and the index can be large.
     let title = matches!(
         hook_event.as_str(),
         "SessionStart" | "UserPromptSubmit" | "Stop"
     )
-    .then(|| crate::codex::thread_names().remove(&session_id))
+    .then(|| crate::codex::thread_names().get(&session_id).cloned())
     .flatten();
 
     let mut ev = serde_json::json!({

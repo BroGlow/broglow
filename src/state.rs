@@ -235,11 +235,14 @@ pub fn read_hook_state() -> HookState {
 
     if !state.codex_questions.is_empty() || !state.codex_turns.is_empty() {
         // Stop can precede the terminal record; readers retry without a hook.
-        let _ = crate::hook::try_update_state(crate::codex::reconcile_rollouts);
-        if let Some(updated) = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-        {
+        let result = crate::hook::try_update_state(crate::codex::reconcile_rollouts);
+        // A hook may have won the lock. Only reread the file in that case
+        // or after an error, never on a successful reconciliation.
+        if let Some(updated) = result.ok().flatten().or_else(|| {
+            std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+        }) {
             state = updated;
         }
     }
@@ -262,11 +265,11 @@ pub fn read_display_state() -> HookState {
         .values()
         .any(|s| s.harness.as_deref() == Some("codex"))
     {
-        let mut names = crate::codex::thread_names();
+        let names = crate::codex::thread_names();
         for (id, session) in &mut state.sessions {
             if session.harness.as_deref() == Some("codex") {
-                if let Some(name) = names.remove(id) {
-                    session.name = Some(name);
+                if let Some(name) = names.get(id) {
+                    session.name = Some(name.clone());
                 }
             }
         }
@@ -684,6 +687,11 @@ mod tests {
         std::fs::write(rollout.path(), format!("{old}{terminal}")).unwrap();
         assert_eq!(read_hook_state().sessions["s0"].status, Status::NeedsHelp);
         std::fs::write(rollout.path(), format!("{old}{terminal}\n")).unwrap();
+        let lock = acquire_state_lock().unwrap();
+        let disk = std::fs::read(state_file_path()).unwrap();
+        assert_eq!(read_hook_state().sessions["s0"].status, Status::NeedsHelp);
+        assert_eq!(std::fs::read(state_file_path()).unwrap(), disk);
+        drop(lock);
         let reconciled = read_hook_state();
         assert_eq!(reconciled.sessions["s0"].status, Status::Inactive);
         assert!(reconciled.codex_questions["s0"].terminal_at.is_some());
@@ -986,10 +994,28 @@ mod tests {
             );
             assert_eq!(std::fs::read(state_file_path()).unwrap(), disk);
         }
-        std::fs::remove_file(index).unwrap();
+        let names = crate::codex::thread_names();
+        assert!(std::rc::Rc::ptr_eq(&names, &crate::codex::thread_names()));
+        for title in ["Same size A", "Same size B"] {
+            std::fs::write(
+                &index,
+                serde_json::json!({"id":"paused", "thread_name":title}).to_string(),
+            )
+            .unwrap();
+            assert_eq!(
+                read_display_state().sessions["paused"].name.as_deref(),
+                Some(title)
+            );
+        }
+        std::fs::remove_file(&index).unwrap();
         assert_eq!(
             serde_json::to_value(read_display_state()).unwrap(),
             serde_json::to_value(original).unwrap()
+        );
+        std::fs::write(&index, &entries).unwrap();
+        assert_eq!(
+            read_display_state().sessions["paused"].name.as_deref(),
+            Some("Renamed 日本語 🦀")
         );
     }
 

@@ -27,6 +27,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use anyhow::Context;
 use serde_json::Value;
@@ -1065,14 +1066,47 @@ fn rollout_metadata(transcript_path: &str) -> Option<Value> {
 /// Session id → thread name from Codex's `session_index.jsonl`. Codex titles
 /// threads itself, so these beat anything broglow could generate. The file
 /// is append-style; the last entry for an id wins.
-pub fn thread_names() -> HashMap<String, String> {
+pub fn thread_names() -> Rc<HashMap<String, String>> {
+    #[derive(Default)]
+    struct Index {
+        bytes: Vec<u8>,
+        names: Rc<HashMap<String, String>>,
+    }
+    // The session reader lives across refreshes. Compare the actual bytes so
+    // even same-size rewrites and replacements on coarse filesystems are seen.
+    thread_local! {
+        static LAST: std::cell::RefCell<Index> = Default::default();
+    }
     let Some(path) = codex_home().map(|h| h.join("session_index.jsonl")) else {
-        return HashMap::new();
+        return Rc::default();
     };
-    let Ok(file) = File::open(path) else {
-        return HashMap::new();
+    let Ok(mut file) = File::open(path) else {
+        return Rc::default();
     };
-    parse_thread_names(BufReader::new(file).lines().map_while(Result::ok))
+    // Stream unusually large indexes without retaining them between reads.
+    const MAX_CACHED_BYTES: u64 = 8 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    if file
+        .by_ref()
+        .take(MAX_CACHED_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return Rc::default();
+    }
+    if bytes.len() as u64 > MAX_CACHED_BYTES {
+        let reader = BufReader::new(bytes.as_slice().chain(file));
+        return Rc::new(parse_thread_names(reader.lines().map_while(Result::ok)));
+    }
+    LAST.with_borrow_mut(|index| {
+        if bytes != index.bytes {
+            index.names = Rc::new(parse_thread_names(
+                bytes.as_slice().lines().map_while(Result::ok),
+            ));
+            index.bytes = bytes;
+        }
+        Rc::clone(&index.names)
+    })
 }
 
 fn parse_thread_names(lines: impl Iterator<Item = String>) -> HashMap<String, String> {
