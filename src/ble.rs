@@ -1456,16 +1456,14 @@ mod mac {
         let last_brightness = Cell::new(initial[0]);
         let last_preview = Cell::new(None::<(BrightnessPreview, StdInstant)>);
         let last_name = RefCell::new(None::<Vec<u8>>);
-        let snapshot = RefCell::new((
-            crate::state::read_hook_state(),
-            config::read_config(),
-            StdInstant::now(),
-        ));
+        let mut reader = crate::state::LampReader::default();
+        reader.refresh();
+        let snapshot = RefCell::new((reader, StdInstant::now()));
         let pulse = RefCell::new({
             let cached = snapshot.borrow();
             crate::led::ExpiryPulse::new(
-                cached.0.question_expiry.as_ref(),
-                crate::led::current_capacity(&cached.0),
+                cached.0.state.question_expiry.as_ref(),
+                crate::led::current_capacity(&cached.0.state),
                 chrono::Utc::now(),
             )
         });
@@ -1536,14 +1534,12 @@ mod mac {
             || {
                 // Effect ticks reuse the snapshot; state/config polling keeps its normal rate.
                 let mut cached = snapshot.borrow_mut();
-                if cached.2.elapsed() >= POLL {
-                    *cached = (
-                        crate::state::read_hook_state(),
-                        config::read_config(),
-                        StdInstant::now(),
-                    );
+                if cached.1.elapsed() >= POLL {
+                    cached.0.refresh();
+                    cached.1 = StdInstant::now();
                 }
-                let (state, cfg, _) = &*cached;
+                let state = &cached.0.state;
+                let cfg = &cached.0.config;
                 let preview = current_preview(id);
                 // Firmware starts the preview duration when its write succeeds.
                 let masked = preview.is_some()
@@ -1569,7 +1565,7 @@ mod mac {
                 pulse
                     .borrow()
                     .poll_interval(POLL, StdInstant::now())
-                    .min(POLL.saturating_sub(snapshot.borrow().2.elapsed()))
+                    .min(POLL.saturating_sub(snapshot.borrow().1.elapsed()))
             },
         )
         .await;

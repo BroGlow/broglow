@@ -28,7 +28,7 @@ impl std::fmt::Display for Status {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct SessionStatus {
     pub status: Status,
     pub last_updated: String,
@@ -221,38 +221,149 @@ pub fn state_file_path() -> PathBuf {
     crate::config::data_dir().join("state.json")
 }
 
-pub fn read_hook_state() -> HookState {
-    crate::t3::refresh();
-    let path = state_file_path();
-    if !path.exists() {
-        return HookState::default();
-    }
+/// A saved snapshot is reusable only until the next age-based pruning pass.
+/// Compare exact contents: hooks replace files by rename, even at the same size.
+pub(crate) struct StateKey {
+    contents: String,
+    keep: crate::config::DoneSessions,
+    expires: Option<DateTime<Utc>>,
+}
 
-    let mut state: HookState = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|content| serde_json::from_str(&content).ok())
-        .unwrap_or_default();
-
-    if !state.codex_questions.is_empty() || !state.codex_turns.is_empty() {
-        // Stop can precede the terminal record; readers retry without a hook.
-        let result = crate::hook::try_update_state(crate::codex::reconcile_rollouts);
-        // A hook may have won the lock. Only reread the file in that case
-        // or after an error, never on a successful reconciliation.
-        if let Some(updated) = result.ok().flatten().or_else(|| {
-            std::fs::read_to_string(&path)
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok())
-        }) {
-            state = updated;
+impl StateKey {
+    pub(crate) fn new(
+        contents: String,
+        state: &HookState,
+        keep: crate::config::DoneSessions,
+    ) -> Self {
+        let expires = if keep.keep_days == 0 {
+            None
+        } else {
+            state
+                .sessions
+                .values()
+                .filter(|s| s.status == Status::Done)
+                .filter_map(|s| s.last_updated.parse::<DateTime<Utc>>().ok())
+                .min()
+                .and_then(|at| at.checked_add_signed(chrono::Duration::days(keep.keep_days.into())))
+        };
+        Self {
+            contents,
+            keep,
+            expires,
         }
     }
+
+    pub(crate) fn matches(
+        &self,
+        contents: &str,
+        keep: crate::config::DoneSessions,
+        now: DateTime<Utc>,
+    ) -> bool {
+        self.keep == keep && self.expires.is_none_or(|at| now <= at) && self.contents == contents
+    }
+}
+
+/// One reader per lamp connection. Never hold the writer lock between samples.
+#[derive(Default)]
+pub(crate) struct LampReader {
+    pub(crate) state: HookState,
+    key: Option<StateKey>,
+    pub(crate) config: crate::config::Config,
+    #[cfg(test)]
+    loads: usize,
+}
+
+impl LampReader {
+    pub(crate) fn refresh(&mut self) -> &HookState {
+        crate::t3::refresh();
+        let contents = std::fs::read_to_string(state_file_path()).ok();
+        let cfg = crate::config::read_config_strict().unwrap_or_else(|_| crate::config::Config {
+            // An unreadable configuration cannot authorize displaying peers.
+            t3_linked_machines_enabled: false,
+            ..Default::default()
+        });
+        let now = Utc::now();
+        let reuse = self
+            .key
+            .as_ref()
+            .zip(contents.as_deref())
+            .is_some_and(|(key, text)| {
+                self.config.t3_linked_machines_enabled == cfg.t3_linked_machines_enabled
+                    && key.matches(text, cfg.done_sessions, now)
+                    && self.state.rollouts_at_eof()
+            });
+        if !reuse {
+            #[cfg(test)]
+            {
+                self.loads += 1;
+            }
+            (self.state, self.key) = load_state(contents, &cfg);
+        }
+        self.config = cfg;
+        // Owner exit and the 24-hour fallback do not require a hook or a file change.
+        reap_ended_sessions(&mut self.state, now, crate::terminal::is_alive);
+        &self.state
+    }
+}
+
+impl HookState {
+    fn rollouts_at_eof(&self) -> bool {
+        let at_eof = |path: &str, offset| {
+            std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == offset)
+        };
+        self.codex_questions
+            .values()
+            .all(|q| at_eof(&q.transcript_path, q.offset))
+            && self
+                .codex_turns
+                .values()
+                .all(|t| at_eof(&t.transcript_path, t.offset))
+    }
+}
+
+pub fn read_hook_state() -> HookState {
+    let mut reader = LampReader::default();
+    reader.refresh();
+    reader.state
+}
+
+fn load_state(
+    contents: Option<String>,
+    cfg: &crate::config::Config,
+) -> (HookState, Option<StateKey>) {
+    let Some((text, mut state)) = contents.and_then(|text| {
+        let state = serde_json::from_str::<HookState>(&text).ok()?;
+        Some((text, state))
+    }) else {
+        return (HookState::default(), None);
+    };
+    let key = if !state.codex_questions.is_empty() || !state.codex_turns.is_empty() {
+        // Stop can precede the terminal record; readers retry without a hook.
+        match crate::hook::try_update_state(crate::codex::reconcile_rollouts) {
+            Ok(Some(updated)) => {
+                state = updated.state;
+                Some(StateKey::new(updated.contents, &state, updated.keep))
+            }
+            _ => {
+                // A hook may have won the lock. Never cache an unverified read.
+                if let Some(newer) = std::fs::read_to_string(state_file_path())
+                    .ok()
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                {
+                    state = newer;
+                }
+                None
+            }
+        }
+    } else {
+        Some(StateKey::new(text, &state, cfg.done_sessions))
+    };
 
     // Apply before both display-name refresh and aggregate/LED computation.
     // Keep the tombstones on disk so later hooks cannot resurrect these runs.
     state.sessions.retain(|_, s| !s.is_codex_background());
-    reap_ended_sessions(&mut state, Utc::now(), crate::terminal::is_alive);
-    crate::t3::hide_provider_sessions(&mut state);
-    state
+    crate::t3::filter_provider_sessions(&mut state, cfg.t3_linked_machines_enabled);
+    (state, key)
 }
 
 /// Refresh titles when displaying sessions, even if a rename fires no hook.
@@ -447,14 +558,18 @@ fn open_state_lock() -> Option<File> {
 /// target. The temp name is PID-scoped so concurrent writers never collide
 /// on the same temp path.
 pub fn write_state_atomic(state: &HookState) -> anyhow::Result<()> {
+    write_state_contents(state).map(drop)
+}
+
+pub(crate) fn write_state_contents(state: &HookState) -> anyhow::Result<String> {
     let path = state_file_path();
     let dir = path.parent().expect("state path must have a parent");
     std::fs::create_dir_all(dir)?;
     let tmp_path = dir.join(format!(".state.{}.tmp", std::process::id()));
     let serialized = serde_json::to_string(state)?;
-    std::fs::write(&tmp_path, serialized)?;
+    std::fs::write(&tmp_path, &serialized)?;
     std::fs::rename(&tmp_path, &path)?;
-    Ok(())
+    Ok(serialized)
 }
 
 #[cfg(test)]
@@ -478,6 +593,20 @@ mod tests {
                 t3_hosted: None,
             },
         );
+    }
+
+    #[test]
+    fn cached_input_expires_at_retention_boundary_or_on_policy_change() {
+        let mut state = HookState::default();
+        let then = Utc::now();
+        done_at(&mut state, "old", Status::Done, then);
+        let mut keep = crate::config::DoneSessions::default();
+        let key = StateKey::new("one".into(), &state, keep);
+        assert!(key.matches("one", keep, then));
+        assert!(!key.matches("two", keep, then));
+        assert!(!key.matches("one", keep, then + chrono::Duration::days(15)));
+        keep.keep_max = 1;
+        assert!(!key.matches("one", keep, then));
     }
 
     #[test]
@@ -594,26 +723,31 @@ mod tests {
             }),
         );
         write_state_atomic(&state).unwrap();
+        let mut lamp = LampReader::default();
+        assert_eq!(lamp.refresh().sessions["s0"].status, Status::Inactive);
+        lamp.refresh();
+        assert_eq!(lamp.loads, 1);
         let terminal = serde_json::json!({"type":"event_msg", "timestamp":Utc::now().to_rfc3339(),
             "payload":{"type":"task_complete", "turn_id":"turn",
                 "error":{"codex_error_info":"server_overloaded"}}})
         .to_string();
         std::fs::write(rollout.path(), &terminal).unwrap();
-        assert_eq!(read_hook_state().sessions["s0"].status, Status::Inactive);
+        assert_eq!(lamp.refresh().sessions["s0"].status, Status::Inactive);
+        assert_eq!(lamp.loads, 2, "partial records must be retried");
         std::fs::write(rollout.path(), terminal + "\n").unwrap();
         // Clear paused can be the first reader after a late failure arrives.
         clear_paused_sessions().unwrap();
         assert!(read_hook_state().sessions["s0"].is_codex_capacity());
         // Repeat via the ordinary refresh path.
         write_state_atomic(&state).unwrap();
-        let failed = read_hook_state();
+        let failed = lamp.refresh().clone();
         assert!(failed.sessions["s0"].is_codex_capacity());
         assert_eq!(failed.capacity_alert.as_ref().unwrap().id, "s0:turn");
         let disk = std::fs::read(state_file_path()).unwrap();
         assert_eq!(read_hook_state().capacity_alert, failed.capacity_alert);
         assert_eq!(std::fs::read(state_file_path()).unwrap(), disk);
         clear_session("s0").unwrap();
-        let dismissed = read_hook_state();
+        let dismissed = lamp.refresh();
         assert!(!dismissed.sessions.contains_key("s0"));
         assert!(dismissed.codex_turns.is_empty());
         assert_eq!(dismissed.capacity_alert, failed.capacity_alert);
@@ -674,6 +808,14 @@ mod tests {
             },
         );
         write_state_atomic(&state).unwrap();
+        let mut reader = LampReader::default();
+        reader.refresh();
+        reader.refresh();
+        assert_eq!(
+            reader.loads, 1,
+            "unchanged state must skip decoding and reconciliation"
+        );
+        assert_eq!(reader.state.sessions["s0"].status, Status::NeedsHelp);
         let old = serde_json::json!({"type":"event_msg", "timestamp": Utc::now().to_rfc3339(),
             "payload":{"type":"task_complete","turn_id":"old-turn"}})
         .to_string()
@@ -682,17 +824,17 @@ mod tests {
             "payload":{"type":"turn_aborted","turn_id":"new-turn"}})
         .to_string();
         std::fs::write(rollout.path(), &old).unwrap();
-        assert_eq!(read_hook_state().sessions["s0"].status, Status::NeedsHelp);
+        assert_eq!(reader.refresh().sessions["s0"].status, Status::NeedsHelp);
         // A partially flushed line must be retried, not consumed as malformed.
         std::fs::write(rollout.path(), format!("{old}{terminal}")).unwrap();
-        assert_eq!(read_hook_state().sessions["s0"].status, Status::NeedsHelp);
+        assert_eq!(reader.refresh().sessions["s0"].status, Status::NeedsHelp);
         std::fs::write(rollout.path(), format!("{old}{terminal}\n")).unwrap();
         let lock = acquire_state_lock().unwrap();
         let disk = std::fs::read(state_file_path()).unwrap();
-        assert_eq!(read_hook_state().sessions["s0"].status, Status::NeedsHelp);
+        assert_eq!(reader.refresh().sessions["s0"].status, Status::NeedsHelp);
         assert_eq!(std::fs::read(state_file_path()).unwrap(), disk);
         drop(lock);
-        let reconciled = read_hook_state();
+        let reconciled = reader.refresh().clone();
         assert_eq!(reconciled.sessions["s0"].status, Status::Inactive);
         assert!(reconciled.codex_questions["s0"].terminal_at.is_some());
         assert_eq!(
@@ -704,10 +846,7 @@ mod tests {
             Aggregate::Red
         );
         let disk = std::fs::read(state_file_path()).unwrap();
-        assert_eq!(
-            read_hook_state().question_expiry,
-            reconciled.question_expiry
-        );
+        assert_eq!(reader.refresh().question_expiry, reconciled.question_expiry);
         assert_eq!(std::fs::read(state_file_path()).unwrap(), disk);
         // Two calls share the turn: answering the newest must retain the older
         // request. After all answers, keep polling for a terminal flushed later.
@@ -821,6 +960,33 @@ mod tests {
                 .all(|s| s.session_id != "remembered"));
         }
         assert_eq!(std::fs::read(state_file_path()).unwrap(), disk);
+
+        let mut lamp = LampReader::default();
+        lamp.refresh();
+        let mut peer = original.sessions["s0"].clone();
+        peer.harness = Some("t3code".into());
+        peer.status = Status::NeedsHelp;
+        original.sessions.insert("peer".into(), peer);
+        original.t3_threads.entry("peer".into()).or_default().source =
+            "t3code:local:remote:peer:".into();
+        write_state_atomic(&original).unwrap();
+        assert!(lamp.refresh().sessions.contains_key("peer"));
+        let path = crate::config::config_file_path();
+        for (text, visible) in [
+            (r#"{"t3_linked_machines_enabled":false}"#, false),
+            ("{}", true),
+            ("broken", false),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(lamp.refresh().sessions.contains_key("peer"), visible);
+        }
+        let bytes = std::fs::read(state_file_path()).unwrap();
+        std::fs::write(state_file_path(), "broken").unwrap();
+        assert!(lamp.refresh().sessions.is_empty());
+        std::fs::write(state_file_path(), bytes).unwrap();
+        assert!(lamp.refresh().sessions.contains_key("s0"));
+        std::fs::remove_file(state_file_path()).unwrap();
+        assert!(lamp.refresh().sessions.is_empty());
     }
 
     #[cfg(unix)]

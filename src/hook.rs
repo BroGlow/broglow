@@ -10,7 +10,7 @@ use chrono::Utc;
 use serde_json::Value;
 
 use crate::state::{
-    acquire_state_lock, state_file_path, write_state_atomic, HookState, SessionStatus, Status,
+    acquire_state_lock, state_file_path, write_state_contents, HookState, SessionStatus, Status,
 };
 
 /// Outcome of loading `state.json` for a read-modify-write cycle.
@@ -18,7 +18,7 @@ enum LoadedState {
     /// No state file yet; safe to start from an empty state.
     Fresh(HookState),
     /// Parsed successfully; safe to modify and write back.
-    Ok(HookState),
+    Ok(HookState, String),
     /// File exists but couldn't be read or parsed (mid-write from another
     /// process, an unknown future schema, a transient AV lock, etc). The
     /// caller MUST NOT write anything: writing here would silently discard
@@ -41,23 +41,30 @@ pub(crate) fn update_state(mutate: impl FnOnce(&mut HookState) -> bool) -> anyho
     update_state_with_lock(acquire_state_lock(), mutate).map(drop)
 }
 
+pub(crate) struct UpdatedState {
+    pub state: HookState,
+    pub contents: String,
+    pub keep: crate::config::DoneSessions,
+}
+
 /// Return the snapshot read under the writer lock, including any saved changes.
 /// Readers can use it directly and retry on the next poll if the lock was busy.
 pub(crate) fn try_update_state(
     mutate: impl FnOnce(&mut HookState) -> bool,
-) -> anyhow::Result<Option<HookState>> {
+) -> anyhow::Result<Option<UpdatedState>> {
     update_state_with_lock(crate::state::try_acquire_state_lock(), mutate)
 }
 
 fn update_state_with_lock(
     lock: Option<File>,
     mutate: impl FnOnce(&mut HookState) -> bool,
-) -> anyhow::Result<Option<HookState>> {
+) -> anyhow::Result<Option<UpdatedState>> {
     let Some(_lock) = lock else {
         return Ok(None);
     };
-    let mut state = match read_state_raw() {
-        LoadedState::Fresh(s) | LoadedState::Ok(s) => s,
+    let (mut state, mut contents) = match read_state_raw() {
+        LoadedState::Fresh(s) => (s, String::new()),
+        LoadedState::Ok(s, contents) => (s, contents),
         LoadedState::Unreadable => return Ok(None),
     };
     let changed = mutate(&mut state);
@@ -69,11 +76,8 @@ fn update_state_with_lock(
                 && !s.is_capacity()
         })
     });
-    let pruned = crate::state::prune_done_sessions(
-        &mut state,
-        Utc::now(),
-        &crate::config::read_config().done_sessions,
-    );
+    let keep = crate::config::read_config().done_sessions;
+    let pruned = crate::state::prune_done_sessions(&mut state, Utc::now(), &keep);
     let count = state.codex_questions.len();
     state.codex_questions.retain(|id, _| {
         state
@@ -94,9 +98,14 @@ fn update_state_with_lock(
         || state.codex_turns.len() != turn_count
         || state.codex_approvals.len() != approval_count
     {
-        write_state_atomic(&state)?;
+        contents = write_state_contents(&state)?;
     }
-    Ok(Some(state))
+    // Pair the exact bytes with their decoded state before releasing the lock.
+    Ok(Some(UpdatedState {
+        state,
+        contents,
+        keep,
+    }))
 }
 
 #[cfg(all(test, unix))]
@@ -1430,7 +1439,7 @@ pub fn run_namer(session_id: &str, transcript_path: &str) -> anyhow::Result<()> 
 /// idle session would show `Session <id>` until its next prompt. The tray runs this once at
 /// startup; best-effort, and never overwrites a name.
 pub fn backfill_claude_titles() -> anyhow::Result<()> {
-    let LoadedState::Ok(state) = read_state_raw() else {
+    let LoadedState::Ok(state, _) = read_state_raw() else {
         return Ok(());
     };
     let titles: Vec<(String, String)> = state
@@ -1515,7 +1524,7 @@ fn run_claude_cli(prompt: &str) -> std::io::Result<std::process::Output> {
 /// lock. An unreadable state file counts as named, so nothing extra happens.
 fn is_unnamed(session_id: &str) -> bool {
     match read_state_raw() {
-        LoadedState::Ok(state) => state
+        LoadedState::Ok(state, _) => state
             .sessions
             .get(session_id)
             .is_none_or(|s| s.name.is_none()),
@@ -1543,7 +1552,7 @@ fn read_state_raw() -> LoadedState {
         return LoadedState::Fresh(HookState::default());
     }
     match serde_json::from_str(&content) {
-        Ok(s) => LoadedState::Ok(s),
+        Ok(s) => LoadedState::Ok(s, content),
         Err(_) => LoadedState::Unreadable,
     }
 }

@@ -1279,9 +1279,14 @@ pub fn dismiss(state: &mut HookState, id: &str) {
 
 /// Display-only: hooks retain their own state, but never duplicate their host
 /// T3 thread, including descendants and threads the user dismissed or archived.
-pub fn hide_provider_sessions(state: &mut HookState) {
+#[cfg(test)]
+fn hide_provider_sessions(state: &mut HookState) {
     let include_remote =
         crate::config::read_config_strict().is_ok_and(|cfg| cfg.t3_linked_machines_enabled);
+    filter_provider_sessions(state, include_remote);
+}
+
+pub(crate) fn filter_provider_sessions(state: &mut HookState, include_remote: bool) {
     let mut native = HashMap::<(&str, &str), Option<DateTime<Utc>>>::new();
     for tracking in state.t3_threads.values() {
         let cutoff = tracking

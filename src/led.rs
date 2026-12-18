@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use serialport::{SerialPort, SerialPortType};
 
 use crate::config;
-use crate::state::{self, aggregate, read_hook_state, Aggregate};
+use crate::state::{self, aggregate, Aggregate, LampReader};
 
 const BAUD: u32 = 115_200;
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -404,12 +404,12 @@ fn drive(
     // Native USB CDC stacks use DTR to learn that a host is listening.
     let _ = port.write_data_terminal_ready(true);
 
-    let mut state = read_hook_state();
-    let mut cfg = config::read_config();
+    let mut reader = LampReader::default();
+    let state = reader.refresh();
     let mut sampled = Instant::now();
     let mut pulse = ExpiryPulse::new(
         state.question_expiry.as_ref(),
-        current_capacity(&state),
+        current_capacity(state),
         chrono::Utc::now(),
     );
     let mut last_sent = None;
@@ -423,14 +423,14 @@ fn drive(
                 let _ = port.flush();
                 return Ok(());
             }
-            state = read_hook_state();
-            cfg = config::read_config();
+            reader.refresh();
             sampled = Instant::now();
         }
+        let state = &reader.state;
         let output = pulse.sample(
             state.question_expiry.as_ref(),
-            current_capacity(&state),
-            status_byte(aggregate(&state, cfg.yellow_mode)),
+            current_capacity(state),
+            status_byte(aggregate(state, reader.config.yellow_mode)),
             false,
             Instant::now(),
             chrono::Utc::now(),
