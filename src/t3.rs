@@ -7,7 +7,7 @@ mod remote;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{DateTime, Utc};
@@ -225,7 +225,7 @@ struct Applied {
 }
 
 impl Applied {
-    fn current(&self, snapshots: &[Snapshot], now: DateTime<Utc>) -> bool {
+    fn current(&self, snapshots: &[Arc<Snapshot>], now: DateTime<Utc>) -> bool {
         self.sources.len() == snapshots.len()
             && self
                 .sources
@@ -249,7 +249,8 @@ impl Applied {
 
 struct CachedSource {
     stamp: Vec<Option<FileStamp>>,
-    snapshot: Snapshot,
+    snapshot: Arc<Snapshot>,
+    journal: Option<Journal>,
 }
 
 static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
@@ -273,6 +274,19 @@ struct FileStamp {
     identity: (u64, u64),
     #[cfg(not(unix))]
     created: Option<SystemTime>,
+}
+
+impl FileStamp {
+    fn same_file(&self, other: &Self) -> bool {
+        #[cfg(unix)]
+        {
+            self.identity == other.identity
+        }
+        #[cfg(not(unix))]
+        {
+            self.created.is_some() && self.created == other.created
+        }
+    }
 }
 
 fn file_stamp(path: &Path) -> std::io::Result<Option<FileStamp>> {
@@ -351,10 +365,10 @@ fn poll_sources() {
         let runtime = match runtime(&source) {
             Ok(Some(runtime)) => runtime,
             Ok(None) => {
-                snapshots.push(Snapshot {
+                snapshots.push(Arc::new(Snapshot {
                     source: source.key,
                     ..Default::default()
-                });
+                }));
                 continue;
             }
             Err(_) => continue,
@@ -382,14 +396,36 @@ fn poll_sources() {
         let cached = cache.sources.get(&source.key);
         let unchanged = cached.filter(|cached| cached.stamp == stamp);
         if let Some(cached) = unchanged.filter(|c| c.snapshot.unreadable_threads.is_empty()) {
-            snapshots.push(cached.snapshot.clone());
+            snapshots.push(Arc::clone(&cached.snapshot));
             continue;
         }
         // Missing, corrupt, busy and unknown schemas leave the last good state.
         let offset = cached.map_or(0, |c| c.snapshot.next_offset);
-        if let Ok(snapshot) = read_source_batch(&source, unchanged.map(|c| &c.snapshot), offset) {
-            queried.push((source.key, stamp, snapshot.clone()));
-            snapshots.push(snapshot);
+        // A WAL checkpoint touches the main file too. Invalidate the
+        // journal on replacement, server restart or a new focus environment.
+        let baseline = cached.filter(|old| {
+            old.stamp[0]
+                .as_ref()
+                .zip(stamp[0].as_ref())
+                .is_some_and(|(a, b)| a.same_file(b))
+                && old.stamp[2..] == stamp[2..]
+        });
+        if let Ok((snapshot, journal)) = read_source_batch(
+            &source,
+            unchanged.map(|c| c.snapshot.as_ref()),
+            offset,
+            baseline,
+        ) {
+            let snapshot = Arc::new(snapshot);
+            snapshots.push(Arc::clone(&snapshot));
+            queried.push((
+                source.key,
+                CachedSource {
+                    stamp,
+                    snapshot,
+                    journal,
+                },
+            ));
         }
     }
     let complete = snapshots.len() == selected_keys.len();
@@ -397,11 +433,11 @@ fn poll_sources() {
     // A WAL write may belong to another part of T3. Compare the entire
     // projection, including hidden threads and provider IDs, before skipping.
     let unchanged = complete
-        && queried.iter().all(|(key, _, snapshot)| {
+        && queried.iter().all(|(key, next)| {
             cache
                 .sources
                 .get(key)
-                .is_some_and(|old| old.snapshot == *snapshot)
+                .is_some_and(|old| old.snapshot == next.snapshot)
         })
         && cache
             .applied
@@ -423,7 +459,7 @@ fn poll_sources() {
         // Re-read under the writer lock. A hook may have changed state
         // since the optimistic comparison, or may still own the lock.
         let Ok(Some(updated)) = crate::hook::try_update_state(|state| {
-            let updated = apply_snapshots_at(state, &snapshots, now);
+            let updated = apply_snapshots_at(state, snapshots.iter().map(Arc::as_ref), now);
             retire_unselected_sources(state, &selected_keys) || updated
         }) else {
             return;
@@ -449,9 +485,7 @@ fn poll_sources() {
     if complete {
         LAST_COMPLETE_SCAN_US.store(started, Ordering::Release);
     }
-    for (key, stamp, snapshot) in queried {
-        cache.sources.insert(key, CachedSource { stamp, snapshot });
-    }
+    cache.sources.extend(queried);
 }
 
 fn open_projection(path: &Path) -> rusqlite::Result<Connection> {
@@ -469,18 +503,161 @@ fn open_projection(path: &Path) -> rusqlite::Result<Connection> {
     Ok(connection)
 }
 
+/// Only use the v2 event log as an invalidation index. Status still comes
+/// from the projections in the very same SQLite read transaction.
+struct Journal {
+    sequence: i64,
+    event_id: String,
+    full_read: Instant,
+    visible_providers: Vec<ProviderSession>,
+}
+
+impl Journal {
+    fn head(db: &Connection) -> Option<(i64, String)> {
+        db.query_row(
+            "SELECT m.last_sequence, e.event_id
+             FROM orchestration_v2_projection_metadata m
+             JOIN orchestration_events e ON e.sequence = m.last_sequence
+             WHERE m.projection_name = 'thread-projections' AND m.schema_version = 2
+               AND e.sequence = (SELECT max(sequence) FROM orchestration_events)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .ok()
+    }
+
+    fn start(db: &Connection, snapshot: &Snapshot) -> Option<Self> {
+        if snapshot.threads.is_empty()
+            || snapshot.threads.len() > MAX_THREADS
+            || !snapshot.unreadable_threads.is_empty()
+        {
+            return None;
+        }
+        let (sequence, event_id) = Self::head(db)?;
+        Some(Self {
+            sequence,
+            event_id,
+            full_read: Instant::now(),
+            visible_providers: visible_providers(db, snapshot)?,
+        })
+    }
+
+    fn refresh(
+        &self,
+        db: &Connection,
+        source: &Source,
+        previous: &Snapshot,
+    ) -> Option<(Snapshot, Self)> {
+        // Fall back for a rebuild, pruning, a large burst, or an unexplained
+        // write. Bound reuse even during a continuous stream of events.
+        let (sequence, event_id) = Self::head(db)?;
+        if self.full_read.elapsed() >= Duration::from_secs(60)
+            || !(1..=4096).contains(&sequence.checked_sub(self.sequence)?)
+        {
+            return None;
+        }
+        let mut statement = db
+            .prepare(
+                "SELECT sequence, event_id, aggregate_kind, application_event_version, stream_id
+             FROM orchestration_events WHERE sequence BETWEEN ?1 AND ?2 ORDER BY sequence",
+            )
+            .ok()?;
+        let mut rows = statement.query([self.sequence, sequence]).ok()?;
+        let anchor = rows.next().ok()??;
+        if anchor.get::<_, i64>(0).ok()? != self.sequence
+            || anchor.get::<_, String>(1).ok()? != self.event_id
+        {
+            return None;
+        }
+        // Keep the entire previous roster for a membership check. A missing
+        // value means the thread must be read again, even after repeated events.
+        let mut roster: HashMap<_, _> = previous
+            .threads
+            .iter()
+            .map(|t| (t.id.as_str(), Some(t)))
+            .collect();
+        for expected in self.sequence + 1..=sequence {
+            let row = rows.next().ok()??;
+            if row.get::<_, i64>(0).ok()? != expected
+                || row.get::<_, String>(2).ok()? != "thread"
+                || row.get::<_, i64>(3).ok()? != 2
+            {
+                return None;
+            }
+            // New, hidden and archived threads can change global ownership
+            // and settlement. Only accelerate activity within the live list.
+            let id = format!("{}{}", source.key, row.get::<_, String>(4).ok()?);
+            *roster.get_mut(id.as_str())? = None;
+        }
+        let mut next = Snapshot {
+            source: source.key.clone(),
+            ..Default::default()
+        };
+        read_visible(db, source, &mut next, None, 0, &roster).ok()?;
+        if next.threads.len() != roster.len()
+            || !next.unreadable_threads.is_empty()
+            || next
+                .threads
+                .iter()
+                .any(|t| !roster.contains_key(t.id.as_str()))
+        {
+            return None;
+        }
+        let visible_providers = visible_providers(db, &next)?;
+        if visible_providers != self.visible_providers {
+            return None;
+        }
+        Some((
+            Snapshot {
+                threads: next.threads,
+                ..previous.clone()
+            },
+            Self {
+                sequence,
+                event_id,
+                full_read: self.full_read,
+                visible_providers,
+            },
+        ))
+    }
+}
+
+fn visible_providers(db: &Connection, snapshot: &Snapshot) -> Option<Vec<ProviderSession>> {
+    let ids = snapshot
+        .threads
+        .iter()
+        .map(|t| t.id.strip_prefix(&snapshot.source))
+        .collect::<Option<Vec<_>>>()?;
+    native_sessions(db, Some(&serde_json::to_string(&ids).ok()?)).ok()
+}
+
 fn read_source_batch(
     source: &Source,
     unchanged: Option<&Snapshot>,
     offset: usize,
-) -> anyhow::Result<Snapshot> {
+    baseline: Option<&CachedSource>,
+) -> anyhow::Result<(Snapshot, Option<Journal>)> {
     let path = source.data().join("statev2.sqlite");
     let mut connection = open_projection(&path)?;
     let transaction = connection.transaction()?;
-    let snapshot = read_snapshot_batch(&transaction, source, unchanged, offset)?;
+    let delta = baseline.and_then(|old| {
+        old.journal
+            .as_ref()?
+            .refresh(&transaction, source, &old.snapshot)
+    });
+    let result = if let Some((snapshot, journal)) = delta {
+        (snapshot, Some(journal))
+    } else {
+        let snapshot = read_snapshot_batch(&transaction, source, unchanged, offset)?;
+        let journal = Journal::start(&transaction, &snapshot);
+        (snapshot, journal)
+    };
     transaction.rollback()?;
-    Ok(snapshot)
+    Ok(result)
 }
+
+const SETTLEMENT: &str =
+    "CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.settledOverride') END";
 
 fn read_snapshot_batch(
     connection: &Connection,
@@ -488,27 +665,22 @@ fn read_snapshot_batch(
     unchanged: Option<&Snapshot>,
     offset: usize,
 ) -> anyhow::Result<Snapshot> {
-    let environment = std::fs::read_to_string(source.data().join("environment-id"))
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| plain_id(s));
     let mut snapshot = Snapshot {
         source: source.key.clone(),
         online: true,
-        provider_sessions: native_sessions(connection)?,
+        provider_sessions: native_sessions(connection, None)?,
         ..Default::default()
     };
     // Match T3's partial expression index exactly. Ordering by its leading
     // columns lets SQLite read settlement from the index without decoding
     // every historical payload. Older schemas can execute the same SQL.
-    let settlement = "CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.settledOverride') END";
     let mut hidden = connection.prepare(&format!(
         "SELECT thread_id, archived_at, deleted_at IS NOT NULL FROM {PREFIX}threads
          WHERE archived_at IS NOT NULL OR deleted_at IS NOT NULL
          UNION ALL
          SELECT thread_id, NULL, 0 FROM (
             SELECT thread_id FROM {PREFIX}threads
-            WHERE archived_at IS NULL AND deleted_at IS NULL AND {settlement} = 'settled'
+            WHERE archived_at IS NULL AND deleted_at IS NULL AND {SETTLEMENT} = 'settled'
             ORDER BY updated_at, thread_id
          )"
     ))?;
@@ -529,6 +701,29 @@ fn read_snapshot_batch(
             snapshot.settled_threads.insert(id);
         }
     }
+    read_visible(
+        connection,
+        source,
+        &mut snapshot,
+        unchanged,
+        offset,
+        &HashMap::new(),
+    )?;
+    Ok(snapshot)
+}
+
+fn read_visible(
+    connection: &Connection,
+    source: &Source,
+    snapshot: &mut Snapshot,
+    unchanged: Option<&Snapshot>,
+    offset: usize,
+    reuse: &HashMap<&str, Option<&Thread>>,
+) -> anyhow::Result<()> {
+    let environment = std::fs::read_to_string(source.data().join("environment-id"))
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| plain_id(s));
     // Imported history carries native references before any T3 work exists.
     let silent = silent_run("r");
     let sql = format!(
@@ -544,7 +739,7 @@ fn read_snapshot_batch(
          JOIN projection_projects p ON p.project_id = t.project_id
          WHERE t.thread_id IN (
              SELECT thread_id FROM {PREFIX}threads
-             WHERE archived_at IS NULL AND deleted_at IS NULL AND {settlement} IS NOT 'settled'
+             WHERE archived_at IS NULL AND deleted_at IS NULL AND {SETTLEMENT} IS NOT 'settled'
              ORDER BY updated_at, thread_id
            )
            AND p.archived_at IS NULL AND p.deleted_at IS NULL
@@ -609,6 +804,10 @@ fn read_snapshot_batch(
             continue;
         }
         budget -= 1;
+        if let Some(Some(previous)) = reuse.get(id.as_str()) {
+            snapshot.threads.push((*previous).clone());
+            continue;
+        }
         let facts = thread_facts(connection, &thread_id)?;
         let snoozed_until = facts.effective_snooze(
             snoozed_until.and_then(|until| until.parse().ok()),
@@ -670,7 +869,7 @@ fn read_snapshot_batch(
             },
         });
     }
-    Ok(snapshot)
+    Ok(())
 }
 
 fn plain_id(id: &str) -> bool {
@@ -700,7 +899,15 @@ pub(crate) fn hook_hosted(harness: Option<&str>) -> Option<bool> {
     }
 }
 
-fn native_sessions(connection: &Connection) -> anyhow::Result<Vec<ProviderSession>> {
+fn native_sessions(
+    connection: &Connection,
+    visible: Option<&str>,
+) -> anyhow::Result<Vec<ProviderSession>> {
+    let scope = if visible.is_some() {
+        "AND pt.thread_id IN (SELECT value FROM json_each(?2))"
+    } else {
+        ""
+    };
     let silent = silent_run("r");
     let sql = format!(
         "SELECT json_extract(pt.payload_json, '$.nativeThreadRef.driver'),
@@ -716,10 +923,15 @@ fn native_sessions(connection: &Connection) -> anyhow::Result<Vec<ProviderSessio
                 OR EXISTS (SELECT 1 FROM {PREFIX}runs r WHERE r.thread_id = pt.thread_id
                      AND json_extract(r.payload_json, '$.providerThreadId') = pt.provider_thread_id
                      AND NOT {silent}))
-         LIMIT ?1"
+         {scope} LIMIT ?1"
     );
     let mut statement = connection.prepare(&sql)?;
-    let rows = statement.query_map([(MAX_NATIVE_SESSIONS + 1) as i64], |row| {
+    let limit = (MAX_NATIVE_SESSIONS + 1) as i64;
+    let params = match visible {
+        Some(_) => rusqlite::params![limit, visible],
+        None => rusqlite::params![limit],
+    };
+    let rows = statement.query_map(params, |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
     })?;
     let mut sessions = Vec::new();
@@ -1172,22 +1384,25 @@ fn apply_snapshots(state: &mut HookState, snapshots: &[Snapshot]) -> bool {
     apply_snapshots_at(state, snapshots, Utc::now())
 }
 
-fn apply_snapshots_at(state: &mut HookState, snapshots: &[Snapshot], now: DateTime<Utc>) -> bool {
+fn apply_snapshots_at<'a>(
+    state: &mut HookState,
+    snapshots: impl IntoIterator<Item = &'a Snapshot>,
+    now: DateTime<Utc>,
+) -> bool {
     let mut changed = false;
     for snapshot in snapshots {
-        let hidden_native_ids: HashSet<&str> = snapshot
-            .provider_sessions
-            .iter()
-            // Generic ACP IDs are not unprefixed BroGlow alert IDs.
-            .filter(|provider| provider.harness != "acpRegistry")
-            .filter(|provider| {
-                state.sessions.get(&provider.id).is_none_or(|session| {
-                    session.t3_hosted != Some(false)
-                        && session.harness.as_deref().unwrap_or("claude") == provider.harness
-                })
+        // Only two alert IDs can require this check, and only on a new
+        // alert. Don't build an index of all historical providers every poll.
+        let hidden_native = |id: &str, sessions: &HashMap<String, SessionStatus>| {
+            snapshot.provider_sessions.iter().any(|provider| {
+                provider.id == id
+                    && provider.harness != "acpRegistry"
+                    && sessions.get(id).is_none_or(|session| {
+                        session.t3_hosted != Some(false)
+                            && session.harness.as_deref().unwrap_or("claude") == provider.harness
+                    })
             })
-            .map(|provider| provider.id.as_str())
-            .collect();
+        };
         // Even an empty local database is a baseline for short first turns.
         let local_online = snapshot.online && !remote::is_remote_source(&snapshot.source);
         if !local_online
@@ -1457,7 +1672,7 @@ fn apply_snapshots_at(state: &mut HookState, snapshots: &[Snapshot], now: DateTi
                             .question_expiry
                             .as_ref()
                             .and_then(|old| old.session_id.as_deref())
-                            .is_some_and(|id| hidden_native_ids.contains(id))
+                            .is_some_and(|id| hidden_native(id, &state.sessions))
                             || event_at_least(
                                 &event.occurred_at,
                                 state
@@ -1483,7 +1698,7 @@ fn apply_snapshots_at(state: &mut HookState, snapshots: &[Snapshot], now: DateTi
                         && new_activity
                         && state.capacity_alert.as_ref().is_none_or(|old| {
                             old.id != event.id
-                                && (hidden_native_ids.contains(old.session_id.as_str())
+                                && (hidden_native(&old.session_id, &state.sessions)
                                     || event_at_least(&event.occurred_at, Some(&old.occurred_at)))
                         })
                 }) {
@@ -1569,6 +1784,11 @@ pub(crate) fn filter_provider_sessions(
             .as_deref()
             .and_then(|at| at.parse().ok());
         for session in &tracking.provider_sessions {
+            // ACP session keys include the harness and profile. Other
+            // providers can only hide a row with exactly this native ID.
+            if session.harness != "acpRegistry" && !state.sessions.contains_key(&session.id) {
+                continue;
+            }
             native
                 .entry((session.harness.as_str(), session.id.as_str()))
                 .and_modify(|at| {
@@ -1649,7 +1869,7 @@ mod tests {
     const LATER: &str = "2026-11-06T10:01:00Z";
 
     fn read_source(source: &Source) -> anyhow::Result<Snapshot> {
-        read_source_batch(source, None, 0)
+        read_source_batch(source, None, 0, None).map(|(snapshot, _)| snapshot)
     }
 
     fn read_snapshot(connection: &Connection, source: &Source) -> anyhow::Result<Snapshot> {
@@ -1729,7 +1949,9 @@ mod tests {
             .set_modified(stamp.modified)
             .unwrap();
         std::fs::rename(replacement, &path).unwrap();
-        assert_ne!(file_stamp(&path).unwrap().unwrap(), stamp);
+        let new_stamp = file_stamp(&path).unwrap().unwrap();
+        assert_ne!(new_stamp, stamp);
+        assert!(!stamp.same_file(&new_stamp));
     }
 
     #[test]
@@ -3356,6 +3578,65 @@ mod tests {
     }
 
     #[test]
+    fn incremental_poll_matches_full_scan_and_rejects_ambiguous_history() {
+        let (_directory, source, db) = fixture();
+        add_thread(&db, "quiet", json!({}));
+        add_thread(&db, "hidden", json!({"settledOverride":"settled"}));
+        add_run(&db, "run", 1, "running", json!({}));
+        db.execute_batch(
+            "CREATE TABLE orchestration_v2_projection_metadata (projection_name TEXT, schema_version INTEGER, last_sequence INTEGER);
+             CREATE TABLE orchestration_events (sequence INTEGER PRIMARY KEY, event_id TEXT, aggregate_kind TEXT, application_event_version INTEGER, stream_id TEXT);
+             INSERT INTO orchestration_v2_projection_metadata VALUES ('thread-projections', 2, 10);
+             INSERT INTO orchestration_events VALUES (10,'before','thread',2,'quiet');"
+        ).unwrap();
+        let original = read_snapshot(&db, &source).unwrap();
+        let journal = Journal::start(&db, &original).unwrap();
+        let refresh = || journal.refresh(&db, &source, &original);
+        // File writes without a corresponding event must use a full read.
+        assert!(refresh().is_none());
+        db.execute_batch(
+            "INSERT INTO orchestration_events VALUES (11,'after','thread',2,'thread');
+             UPDATE orchestration_v2_projection_metadata SET last_sequence=11;
+             UPDATE orchestration_v2_projection_runs SET status='completed';
+             UPDATE orchestration_v2_projection_threads SET title='New title' WHERE thread_id='thread';
+             INSERT INTO orchestration_v2_projection_runtime_requests VALUES ('pending','thread','user_input','pending','2026-11-06T10:01:00Z',NULL,'{}');"
+        ).unwrap();
+        let (updated, mut next) = refresh().expect("only the busy thread needs new details");
+        assert!(updated == read_snapshot(&db, &source).unwrap());
+        assert_eq!(updated.threads[0].session.status, Status::NeedsHelp);
+        assert_eq!(updated.settled_threads.len(), 1);
+        for change in [
+            "UPDATE orchestration_events SET stream_id='hidden' WHERE sequence=11",
+            "UPDATE orchestration_events SET aggregate_kind='project' WHERE sequence=11",
+            "UPDATE orchestration_events SET application_event_version=3 WHERE sequence=11",
+            "UPDATE orchestration_events SET event_id='replacement' WHERE sequence=10",
+            "DELETE FROM orchestration_events WHERE sequence=10",
+            "UPDATE orchestration_v2_projection_metadata SET schema_version=3",
+            "UPDATE orchestration_v2_projection_metadata SET last_sequence=12",
+            "UPDATE orchestration_events SET sequence=12 WHERE sequence=11; UPDATE orchestration_v2_projection_metadata SET last_sequence=12",
+            "UPDATE orchestration_v2_projection_threads SET archived_at='now' WHERE thread_id='thread'",
+            "UPDATE projection_projects SET deleted_at='now'",
+            "INSERT INTO orchestration_v2_projection_provider_threads VALUES ('new','thread','{\"firstRunOrdinal\":1,\"nativeThreadRef\":{\"driver\":\"codex\",\"nativeId\":\"new\",\"strength\":\"strong\"}}')",
+        ] {
+            db.execute_batch("SAVEPOINT edit").unwrap();
+            db.execute_batch(change).unwrap();
+            assert!(refresh().is_none(), "{change}");
+            db.execute_batch("ROLLBACK TO edit; RELEASE edit").unwrap();
+        }
+        db.execute_batch(
+            "INSERT INTO orchestration_events VALUES (12,'resolve','thread',2,'thread'), (13,'resume','thread',2,'thread');
+             UPDATE orchestration_v2_projection_metadata SET last_sequence=13;
+             UPDATE orchestration_v2_projection_runtime_requests SET status='resolved';
+             UPDATE orchestration_v2_projection_runs SET status='running';"
+        ).unwrap();
+        let (resumed, _) = next.refresh(&db, &source, &updated).unwrap();
+        assert!(resumed == read_snapshot(&db, &source).unwrap());
+        assert_eq!(resumed.threads[0].session.status, Status::Active);
+        next.full_read -= Duration::from_secs(60);
+        assert!(next.refresh(&db, &source, &updated).is_none());
+    }
+
+    #[test]
     fn large_databases_keep_approvals_live_and_finish_the_backlog() {
         let (_directory, source, connection) = fixture();
         let transaction = connection.unchecked_transaction().unwrap();
@@ -3755,10 +4036,10 @@ mod tests {
             let applied = cache.applied.as_ref().unwrap();
             let mut view = cache.sources[&source.key].snapshot.clone();
             let wake = applied.at + chrono::Duration::minutes(1);
-            view.threads[0].snoozed_until = Some(wake);
+            Arc::make_mut(&mut view).threads[0].snoozed_until = Some(wake);
             assert!(applied.current(std::slice::from_ref(&view), applied.at));
             assert!(!applied.current(std::slice::from_ref(&view), wake));
-            view.online = false;
+            Arc::make_mut(&mut view).online = false;
             assert!(!applied.current(&[view], applied.at));
         }
         let mut edited = raw();
