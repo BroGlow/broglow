@@ -313,16 +313,14 @@ impl LampReader {
 
 impl HookState {
     fn rollouts_at_eof(&self) -> bool {
-        let at_eof = |path: &str, offset| {
-            std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == offset)
-        };
+        use crate::codex::rollout_at_eof;
         self.codex_questions
             .values()
-            .all(|q| at_eof(&q.transcript_path, q.offset))
+            .all(|q| rollout_at_eof(&q.transcript_path, q.offset))
             && self
                 .codex_turns
                 .values()
-                .all(|t| at_eof(&t.transcript_path, t.offset))
+                .all(|t| rollout_at_eof(&t.transcript_path, t.offset))
     }
 }
 
@@ -347,10 +345,13 @@ fn load_state(
     // Idle FreeHand sessions can stay open for days. Only take the writer
     // lock on a transition, then recheck against the latest hook state.
     #[cfg(unix)]
-    let pending = crate::freehand::reconcile(&mut state) || pending;
-    let key = if pending {
+    let freehand_changed = !pending && crate::freehand::reconcile(&mut state);
+    #[cfg(not(unix))]
+    let freehand_changed = false;
+    let key = if pending || freehand_changed {
         // Codex terminal records can arrive late. FreeHand has no prompt hook.
-        match crate::hook::try_update_state(|state| {
+        let original = (!freehand_changed).then_some((text.as_str(), &mut state));
+        match crate::hook::try_update_state_from(original, |state| {
             let changed = crate::codex::reconcile_rollouts(state);
             #[cfg(unix)]
             let changed = changed | crate::freehand::reconcile(state);

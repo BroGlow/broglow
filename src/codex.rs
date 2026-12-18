@@ -259,6 +259,9 @@ pub(crate) fn reconcile_turns(state: &mut crate::state::HookState) -> bool {
         };
         // Bound each tick, including a huge or partially flushed JSON line.
         const BUDGET: u64 = 256 * 1024;
+        if rollout_at_eof(&pending.transcript_path, pending.offset) {
+            continue;
+        }
         let Ok(mut file) = File::open(&pending.transcript_path) else {
             continue;
         };
@@ -571,7 +574,14 @@ enum QuestionResolution {
     Terminal(String),
 }
 
+pub(crate) fn rollout_at_eof(path: &str, offset: u64) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == offset)
+}
+
 fn question_resolution(pending: &mut PendingQuestion) -> Option<QuestionResolution> {
+    if rollout_at_eof(&pending.transcript_path, pending.offset) {
+        return None;
+    }
     // Bound each tick, including an unexpectedly enormous or incomplete JSON line.
     const BUDGET: u64 = 256 * 1024;
     let mut file = File::open(&pending.transcript_path).ok()?;

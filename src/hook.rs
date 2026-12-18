@@ -38,7 +38,7 @@ enum LoadedState {
 /// `true`. The lock is held for the whole span and released when this returns.
 /// If locking fails, skip this update rather than risk clobbering another writer.
 pub(crate) fn update_state(mutate: impl FnOnce(&mut HookState) -> bool) -> anyhow::Result<()> {
-    update_state_with_lock(acquire_state_lock(), mutate).map(drop)
+    update_state_with_lock(acquire_state_lock(), None, mutate).map(drop)
 }
 
 pub(crate) struct UpdatedState {
@@ -52,17 +52,27 @@ pub(crate) struct UpdatedState {
 pub(crate) fn try_update_state(
     mutate: impl FnOnce(&mut HookState) -> bool,
 ) -> anyhow::Result<Option<UpdatedState>> {
-    update_state_with_lock(crate::state::try_acquire_state_lock(), mutate)
+    try_update_state_from(None, mutate)
+}
+
+/// Reuse an optimistic decode only if the locked read matches byte for byte.
+/// The candidate must still be the unmodified state from that read.
+pub(crate) fn try_update_state_from(
+    candidate: Option<(&str, &mut HookState)>,
+    mutate: impl FnOnce(&mut HookState) -> bool,
+) -> anyhow::Result<Option<UpdatedState>> {
+    update_state_with_lock(crate::state::try_acquire_state_lock(), candidate, mutate)
 }
 
 fn update_state_with_lock(
     lock: Option<File>,
+    candidate: Option<(&str, &mut HookState)>,
     mutate: impl FnOnce(&mut HookState) -> bool,
 ) -> anyhow::Result<Option<UpdatedState>> {
     let Some(_lock) = lock else {
         return Ok(None);
     };
-    let (mut state, mut contents) = match read_state_raw() {
+    let (mut state, mut contents) = match read_state_raw(candidate) {
         LoadedState::Fresh(s) => (s, String::new()),
         LoadedState::Ok(s, contents) => (s, contents),
         LoadedState::Unreadable => return Ok(None),
@@ -1439,7 +1449,7 @@ pub fn run_namer(session_id: &str, transcript_path: &str) -> anyhow::Result<()> 
 /// idle session would show `Session <id>` until its next prompt. The tray runs this once at
 /// startup; best-effort, and never overwrites a name.
 pub fn backfill_claude_titles() -> anyhow::Result<()> {
-    let LoadedState::Ok(state, _) = read_state_raw() else {
+    let LoadedState::Ok(state, _) = read_state_raw(None) else {
         return Ok(());
     };
     let titles: Vec<(String, String)> = state
@@ -1523,7 +1533,7 @@ fn run_claude_cli(prompt: &str) -> std::io::Result<std::process::Output> {
 /// whether a transcript read is worth it; the write itself re-checks under the
 /// lock. An unreadable state file counts as named, so nothing extra happens.
 fn is_unnamed(session_id: &str) -> bool {
-    match read_state_raw() {
+    match read_state_raw(None) {
         LoadedState::Ok(state, _) => state
             .sessions
             .get(session_id)
@@ -1535,7 +1545,7 @@ fn is_unnamed(session_id: &str) -> bool {
 
 /// Read `state.json` without the staleness downgrade that `read_hook_state`
 /// applies — the hook must persist exactly what it observes.
-fn read_state_raw() -> LoadedState {
+fn read_state_raw(candidate: Option<(&str, &mut HookState)>) -> LoadedState {
     let path = state_file_path();
     let content = match std::fs::read_to_string(&path) {
         Ok(c) => c,
@@ -1544,6 +1554,10 @@ fn read_state_raw() -> LoadedState {
         }
         Err(_) => return LoadedState::Unreadable,
     };
+    decode_state(content, candidate)
+}
+
+fn decode_state(content: String, candidate: Option<(&str, &mut HookState)>) -> LoadedState {
     // A zero-length file is not a mid-write snapshot (writes land by rename);
     // it is what a crash during that rename, or a hand truncation, leaves
     // behind. Calling it unreadable would freeze every hook until someone
@@ -1551,10 +1565,38 @@ fn read_state_raw() -> LoadedState {
     if content.trim().is_empty() {
         return LoadedState::Fresh(HookState::default());
     }
+    if let Some((_, decoded)) = candidate.filter(|(text, _)| *text == content) {
+        return LoadedState::Ok(std::mem::take(decoded), content);
+    }
     match serde_json::from_str(&content) {
         Ok(s) => LoadedState::Ok(s, content),
         Err(_) => LoadedState::Unreadable,
     }
+}
+
+#[cfg(test)]
+#[test]
+fn reuse_decoded_state_only_when_the_locked_bytes_match() {
+    // The optimistic read can race with a hook's same-size replacement.
+    let first = r#"{"sessions":{},"codex_side_chats":["before"]}"#;
+    let second = r#"{"sessions":{},"codex_side_chats":["second"]}"#;
+    let mut decoded: HookState = serde_json::from_str(first).unwrap();
+    let LoadedState::Ok(fresh, _) = decode_state(second.into(), Some((first, &mut decoded))) else {
+        panic!("expected the newly published state");
+    };
+    assert!(fresh.codex_side_chats.contains("second"));
+    assert!(matches!(
+        decode_state("{".into(), Some((first, &mut decoded))),
+        LoadedState::Unreadable
+    ));
+    let LoadedState::Ok(reused, _) = decode_state(first.into(), Some((first, &mut decoded))) else {
+        panic!("expected the original state");
+    };
+    assert!(reused.codex_side_chats.contains("before"));
+    assert!(
+        decoded.codex_side_chats.is_empty(),
+        "move the verified snapshot"
+    );
 }
 
 /// Extract the first user prompt from a JSONL transcript. `content` may be a
