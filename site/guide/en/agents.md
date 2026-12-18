@@ -117,7 +117,10 @@ alone does not create such a link. Create a read-only machine link in T3 first;
 BroGlow does not pair machines or start remote tasks. Polling runs in the background, so
 an unreachable machine does not block local updates. BroGlow rotates through the
 links, polling up to eight machines per round. A deferred poll keeps the
-last known status. To turn this off, add this
+last known status. If one thread's history is too large to read, BroGlow still
+updates the other threads. Pending approvals reappear after reconnecting unless
+you dismissed them, even if BroGlow already cleared the old history entries.
+To turn this off, add this
 field to your existing `~/.broglow/config.json` (or `$BROGLOW_HOME/config.json`),
 preserving the other fields:
 

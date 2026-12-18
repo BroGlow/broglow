@@ -152,27 +152,13 @@ fn poll() {
         return;
     }
     let _ = crate::hook::try_update_state(|state| {
-        let disabled = !enabled();
-        if disabled {
-            snapshots.clear();
-        }
-        deferred.extend(snapshots.iter().map(|s| s.source.clone()));
-        let retired: HashSet<String> = state
-            .t3_threads
-            .values()
-            .map(|tracking| &tracking.source)
-            .filter(|source| {
-                is_remote_source(source)
-                    && (disabled || !deferred.contains(*source))
-                    && (disabled || checked_parents.iter().any(|p| source.starts_with(p)))
-            })
-            .cloned()
-            .collect();
-        snapshots.extend(retired.into_iter().map(|source| Snapshot {
-            source,
-            ..Default::default()
-        }));
-        super::apply_snapshots(state, &snapshots)
+        apply_peer_poll(
+            state,
+            &mut snapshots,
+            &checked_parents,
+            deferred,
+            !enabled(),
+        )
     });
     let live: HashSet<&str> = snapshots
         .iter()
@@ -182,6 +168,36 @@ fn poll() {
     if cache.threads.len() > super::MAX_THREADS * MAX_PEERS {
         cache.threads.retain(|id, _| live.contains(id.as_str()));
     }
+}
+
+fn apply_peer_poll(
+    state: &mut crate::state::HookState,
+    snapshots: &mut Vec<Snapshot>,
+    checked_parents: &[String],
+    mut deferred: HashSet<String>,
+    disabled: bool,
+) -> bool {
+    if disabled {
+        snapshots.clear();
+        deferred.clear();
+    }
+    deferred.extend(snapshots.iter().map(|s| s.source.clone()));
+    let retired: HashSet<String> = state
+        .t3_threads
+        .values()
+        .map(|tracking| &tracking.source)
+        .filter(|source| {
+            is_remote_source(source)
+                && !deferred.contains(*source)
+                && (disabled || checked_parents.iter().any(|p| source.starts_with(p)))
+        })
+        .cloned()
+        .collect();
+    snapshots.extend(retired.into_iter().map(|source| Snapshot {
+        source,
+        ..Default::default()
+    }));
+    super::apply_snapshots(state, snapshots)
 }
 
 fn remote_tracking(path: &Path) -> Result<HashMap<String, Vec<String>>> {
@@ -276,7 +292,7 @@ fn links(source: &Source) -> Result<Vec<Link>> {
     }
     let mut statement = connection.prepare(
         "SELECT environment_id, secret_name, urls_json, expires_at FROM peer_environment_links
-         WHERE fenced = 1 ORDER BY environment_id",
+         WHERE fenced = 1 AND julianday(expires_at) > julianday('now') ORDER BY environment_id",
     )?;
     let rows = statement.query_map([], |row| {
         Ok((
@@ -714,7 +730,7 @@ fn read_threads(
         .iter()
         .filter_map(|p| p["id"].as_str().map(|id| (id, p)))
         .collect();
-    let listed = pages(
+    let mut listed = pages(
         client,
         "t3_thread_list",
         "threads",
@@ -725,6 +741,9 @@ fn read_threads(
         online: true,
         ..Default::default()
     };
+    // Read smaller histories first so an oversized thread cannot consume
+    // the peer's entire time budget before other approvals are read.
+    listed.sort_by_key(|item| item["itemCount"].as_u64().unwrap_or(0) > MAX_ITEMS as u64);
     let mut seen = HashSet::new();
     for item in listed {
         let id = item["threadId"]
@@ -752,24 +771,32 @@ fn read_threads(
             item["pendingRequestCount"]
         ]))?;
         let project = project.and_then(|p| p["workspaceRoot"].as_str());
-        let mut thread = if let Some(cached) =
-            cache.get(&full_id).filter(|cached| cached.stamp == stamp)
-        {
-            cached.thread.clone()
-        } else {
-            let Some(thread) = read_thread(source, environment, id, client, &mut snapshot)? else {
-                cache.remove(&full_id);
-                continue;
+        let mut thread =
+            if let Some(cached) = cache.get(&full_id).filter(|cached| cached.stamp == stamp) {
+                cached.thread.clone()
+            } else {
+                let thread = match read_thread(source, environment, id, client, &mut snapshot) {
+                    Ok(Some(thread)) => thread,
+                    Ok(None) => {
+                        cache.remove(&full_id);
+                        continue;
+                    }
+                    Err(_) => {
+                        // A listed thread can exceed the detail budget. Keep its
+                        // last good state and publish the other threads normally.
+                        snapshot.unreadable_threads.insert(full_id);
+                        continue;
+                    }
+                };
+                cache.insert(
+                    full_id,
+                    CachedThread {
+                        stamp,
+                        thread: thread.clone(),
+                    },
+                );
+                thread
             };
-            cache.insert(
-                full_id,
-                CachedThread {
-                    stamp,
-                    thread: thread.clone(),
-                },
-            );
-            thread
-        };
         if thread.session.status == Status::Done {
             continue;
         }
@@ -795,20 +822,22 @@ fn read_threads(
     }
     // The active list omits archived threads. Check previously known IDs to
     // confirm their status without downloading their full history.
-    let mut missing: HashSet<_> = tracked
-        .iter()
-        .filter(|id| !seen.contains(*id))
-        .cloned()
-        .collect();
-    missing.extend(cache.iter().filter_map(|(id, cached)| {
+    let cached = cache.iter().filter_map(|(id, entry)| {
         id.strip_prefix(&source.key)
-            .filter(|id| !seen.contains(*id) && cached.thread.session.status != Status::Done)
+            .filter(|_| entry.thread.session.status != Status::Done)
             .map(str::to_owned)
-    }));
+    });
+    let missing: Vec<_> = tracked
+        .iter()
+        .cloned()
+        .chain(cached)
+        .filter(|id| seen.insert(id.clone()))
+        .collect();
     for (index, id) in missing.into_iter().enumerate() {
         let full_id = format!("{}{id}", source.key);
         cache.remove(&full_id);
         if index >= MAX_ARCHIVE_LOOKUPS {
+            snapshot.unchecked_threads.insert(full_id);
             continue;
         }
         let arguments =
@@ -954,17 +983,40 @@ fn project_thread(
         status,
         "preparing" | "starting" | "running" | "waiting" | "queued"
     ) || !detail["activeRunId"].is_null();
+    let user_time = |item: &&Value| {
+        let at = item["createdAt"]
+            .as_str()
+            .or_else(|| item["updatedAt"].as_str())?;
+        DateTime::parse_from_rfc3339(at).ok()
+    };
     let last_user = items
         .iter()
         .filter(|item| item["type"] == "user_message" && item["createdBy"] == "user")
-        .filter_map(|item| item["updatedAt"].as_str())
+        .filter_map(user_time)
         .max();
     let blocking_card = items.iter().any(|item| {
         item["status"] == "waiting"
-            && ((item["type"] == "secret_request" && active)
+            && ((item["type"] == "secret_request"
+                && active
+                && !runs.iter().any(|run| {
+                    !item["runId"].is_null()
+                        && run["runId"] == item["runId"]
+                        && matches!(
+                            run["status"].as_str(),
+                            Some(
+                                "rolled_back"
+                                    | "cancelled"
+                                    | "completed"
+                                    | "failed"
+                                    | "interrupted"
+                            )
+                        )
+                }))
                 || (item["type"] == "link_request"
-                    && item["updatedAt"]
+                    && item["startedAt"]
                         .as_str()
+                        .or_else(|| item["updatedAt"].as_str())
+                        .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
                         .is_some_and(|at| last_user.is_none_or(|user| at >= user))))
     });
     let rolled_back: HashSet<&str> = runs
@@ -1073,7 +1125,7 @@ fn project_thread(
                 && item["createdBy"] == "user"
                 && item["sourceThreadId"] == id
         })
-        .filter_map(|item| DateTime::parse_from_rfc3339(item["updatedAt"].as_str()?).ok())
+        .filter_map(user_time)
         .max()
         .map(|at| at.with_timezone(&Utc).to_rfc3339());
     Ok(Thread {
@@ -1481,6 +1533,99 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_thread_read_does_not_discard_peer_approvals() {
+        let (_dir, source) = fixture();
+        let mut pending = detail();
+        pending["pendingRequestCount"] = json!(1);
+        let (url, worker) = server(vec![
+            reply(
+                1,
+                json!({"structuredContent":{"projects":[],"nextCursor":null}}),
+            ),
+            reply(
+                2,
+                json!({"structuredContent":{"threads":[pending,{"threadId":"broken"}],"nextCursor":null}}),
+            ),
+            reply(
+                3,
+                json!({"structuredContent":{"thread":pending,"recentRuns":[],"items":[],"hasMore":false}}),
+            ),
+            reply(
+                4,
+                json!({"isError":true,"content":[{"type":"text","text":"Temporary failure."}]}),
+            ),
+        ]);
+        let snapshot = read_threads(
+            &source,
+            "remote",
+            &mut client(url),
+            &mut HashMap::new(),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(snapshot.threads[0].session.status, Status::NeedsHelp);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn a_batch_archive_does_not_revive_the_thread_over_the_lookup_limit() {
+        let (_dir, source) = fixture();
+        let mut state = crate::state::HookState::default();
+        let mut initial = Snapshot {
+            source: source.key.clone(),
+            online: true,
+            ..Default::default()
+        };
+        let mut replies = vec![
+            reply(
+                1,
+                json!({"structuredContent":{"projects":[],"nextCursor":null}}),
+            ),
+            reply(
+                2,
+                json!({"structuredContent":{"threads":[],"nextCursor":null}}),
+            ),
+        ];
+        let ids: Vec<_> = (0..=MAX_ARCHIVE_LOOKUPS)
+            .map(|i| format!("thread{i}"))
+            .collect();
+        for id in &ids {
+            let item = json!({"sourceThreadId":id,"createdBy":"user","type":"user_message","updatedAt":AT});
+            initial
+                .threads
+                .push(project_thread(&source, "remote", id, &detail(), &[], &[item]).unwrap());
+        }
+        // Confirm as many as the lookup budget allows, then restore the
+        // entire list before another archive lookup is possible.
+        for id in ids.iter().take(MAX_ARCHIVE_LOOKUPS) {
+            replies.push(reply(
+                replies.len() as u64 + 1,
+                json!({"structuredContent":{"thread":{"threadId":id,"archived":true,"archivedAt":LATER}}}),
+            ));
+        }
+        let (url, worker) = server(replies);
+        super::super::apply_snapshots(&mut state, std::slice::from_ref(&initial));
+        let hidden = read_threads(
+            &source,
+            "remote",
+            &mut client(url),
+            &mut HashMap::new(),
+            &ids,
+        )
+        .unwrap();
+        super::super::apply_snapshots(&mut state, &[hidden]);
+        assert!(state.sessions.is_empty());
+        super::super::apply_snapshots(&mut state, std::slice::from_ref(&initial));
+        assert!(state.sessions.is_empty());
+        for thread in &mut initial.threads {
+            thread.latest_user_at = Some("2026-11-06T10:02:00Z".into());
+        }
+        super::super::apply_snapshots(&mut state, &[initial]);
+        assert_eq!(state.sessions.len(), ids.len());
+        worker.join().unwrap();
+    }
+
+    #[test]
     fn peer_settlement_evicts_cached_threads_and_reopening_reads_fresh_detail() {
         let (_directory, source) = fixture();
         let mut replies = Vec::new();
@@ -1650,6 +1795,94 @@ mod tests {
             }
             assert!(!state.t3_threads.contains_key(&id));
             worker.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn deferred_peer_keeps_its_pending_request_until_unlink_or_disable() {
+        let (_dir, parent) = fixture();
+        let link = Link {
+            environment: "peer".into(),
+            secret_name: "test".into(),
+            urls: vec![],
+        };
+        let source = link.source(&parent);
+        let mut metadata = detail();
+        metadata["pendingRequestCount"] = json!(1);
+        let thread = project_thread(&source, "peer", "thread", &metadata, &[], &[]).unwrap();
+        let id = thread.id.clone();
+        let mut state = crate::state::HookState::default();
+        let checked = [format!("{}remote:", parent.key)];
+        let deferred = HashSet::from([source.key.clone()]);
+        let mut initial = vec![Snapshot {
+            source: source.key,
+            online: true,
+            threads: vec![thread],
+            ..Default::default()
+        }];
+        apply_peer_poll(&mut state, &mut initial, &checked, HashSet::new(), false);
+        apply_peer_poll(
+            &mut state,
+            &mut Vec::new(),
+            &checked,
+            deferred.clone(),
+            false,
+        );
+        assert_eq!(state.sessions[&id].status, Status::NeedsHelp);
+        for (skip, disabled) in [(HashSet::new(), false), (deferred, true)] {
+            let mut end = state.clone();
+            apply_peer_poll(&mut end, &mut Vec::new(), &checked, skip, disabled);
+            assert_eq!(end.sessions[&id].status, Status::Done);
+        }
+    }
+
+    #[test]
+    fn a_later_run_does_not_reactivate_a_closed_runs_secret_request() {
+        let (_dir, source) = fixture();
+        let mut metadata = detail();
+        metadata["activeRunId"] = json!("new");
+        let card = json!({"itemId":"card","runId":"old","status":"waiting","type":"secret_request","updatedAt":AT});
+        for (status, expected) in [
+            ("rolled_back", Status::Active),
+            ("cancelled", Status::Active),
+            ("waiting", Status::NeedsHelp),
+        ] {
+            let runs = [
+                json!({"runId":"old","status":status}),
+                json!({"runId":"new","status":"running"}),
+            ];
+            let thread = project_thread(
+                &source,
+                "remote",
+                "thread",
+                &metadata,
+                &runs,
+                std::slice::from_ref(&card),
+            )
+            .unwrap();
+            assert_eq!(thread.session.status, expected);
+        }
+    }
+
+    #[test]
+    fn fractional_reply_clears_a_link_card_but_an_edit_does_not() {
+        let (_directory, source) = fixture();
+        let card = json!({"itemId":"card","sourceThreadId":"thread","status":"waiting","type":"link_request","updatedAt":AT});
+        for (created, expected) in [
+            ("2026-11-06T10:00:00.810Z", Status::Inactive),
+            ("2026-11-06T09:59:59Z", Status::NeedsHelp),
+        ] {
+            let reply = json!({"itemId":"reply","type":"user_message","sourceThreadId":"thread","createdBy":"user","createdAt":created,"updatedAt":"2026-11-06T10:00:00.810Z"});
+            let thread = project_thread(
+                &source,
+                "remote",
+                "thread",
+                &detail(),
+                &[],
+                &[card.clone(), reply],
+            )
+            .unwrap();
+            assert_eq!(thread.session.status, expected);
         }
     }
 
@@ -1873,6 +2106,9 @@ mod tests {
             INSERT INTO peer_environment_links VALUES ('valid','peer','[\"https://example.com\"]','2999-01-01T00:00:00Z',1);
             INSERT INTO peer_environment_links VALUES ('expired','peer','[]','2000-01-01T00:00:00Z',1);
             INSERT INTO peer_environment_links VALUES ('unfenced','peer','[]','2999-01-01T00:00:00Z',0);").unwrap();
+        for i in 1..MAX_PEERS {
+            connection.execute("INSERT INTO peer_environment_links VALUES (?1,'peer','[]','2000-01-01T00:00:00Z',1)",[format!("expired{i}")]).unwrap();
+        }
         let links = links(&source).unwrap();
         assert_eq!(links.len(), 1);
         assert_eq!(links[0].environment, "valid");
@@ -1883,7 +2119,7 @@ mod tests {
                 .query_row("SELECT COUNT(*) FROM peer_environment_links", [], |row| row
                     .get::<_, u32>(0))
                 .unwrap(),
-            3
+            3 + MAX_PEERS as u32 - 1
         );
         let alternate = Source::new(_directory.path().join("alternate"));
         std::fs::create_dir_all(alternate.data()).unwrap();

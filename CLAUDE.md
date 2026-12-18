@@ -88,7 +88,9 @@ grant or board operation: record those acceptance checks separately.
 - **t3.rs** — read-only T3 Code v2 SQLite projection, automatic source discovery
   (`userdata` and `dev` under `~/.t3`; explicit `T3CODE_HOME` selects
   only `userdata`), local-server PID liveness, provider-session
-  deduplication and activity-based dismissal. The shared state reader polls it;
+  deduplication and activity-based dismissal. Track reader PIDs per source so
+  concurrent readers with different homes preserve each other's approvals.
+  The shared state reader polls it;
   T3 uses the `t3code` harness, **T3 Code** label and `t3` badge, with no hook install.
   Upstream contracts: [v2 schema](https://github.com/pingdotgg/t3code/blob/main/apps/server/src/persistence/Migrations/055_OrchestrationV2.ts),
   [home paths](https://github.com/pingdotgg/t3code/blob/main/apps/server/src/config.ts),
@@ -97,6 +99,8 @@ grant or board operation: record those acceptance checks separately.
 - **t3_remote.rs** — separate bounded background polling of existing T3 peer links
   through read-only MCP tools; credentials stay out of argv and logs. Honor
   `t3_linked_machines_enabled` (default `true`) before connecting and applying results.
+  Retain deferred peers until checked. A failed detail read preserves that thread's
+  last status while the other threads update. Online peers are exempt from the 24h PID fallback.
   See [T3 coverage and opt-out](site/guide/en/agents.md#t3-code-setup).
 - **state.rs** — `HookState`/`SessionStatus`/`Status` types (incl. the optional
   `harness` tag: absent = Claude, `"opencode"` = opencode), `state.json` read/write

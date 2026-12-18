@@ -406,8 +406,18 @@ pub fn read_display_state() -> HookState {
 ///
 /// This mutates a snapshot only; it never writes `state.json`.
 fn reap_ended_sessions(state: &mut HookState, now: DateTime<Utc>, is_alive: impl Fn(u32) -> bool) {
-    for s in state.sessions.values_mut() {
+    for (id, s) in &mut state.sessions {
         if s.status == Status::Done {
+            continue;
+        }
+        // A linked machine has no local PID. Its latest message can be
+        // days old while the peer still reports an outstanding approval.
+        if s.harness.as_deref() == Some("t3code")
+            && state
+                .t3_threads
+                .get(id)
+                .is_some_and(crate::t3::Tracking::online_peer)
+        {
             continue;
         }
         if let Some(pid) = s.terminal.as_ref().and_then(|t| t.owner_pid) {
@@ -593,6 +603,25 @@ mod tests {
                 t3_hosted: None,
             },
         );
+    }
+
+    #[test]
+    fn old_pending_remote_session_survives_an_online_poll() {
+        let now = Utc::now();
+        let mut state = HookState::default();
+        let id = "t3code:local:remote:peer:thread";
+        done_at(
+            &mut state,
+            id,
+            Status::NeedsHelp,
+            now - chrono::Duration::days(2),
+        );
+        state.sessions.get_mut(id).unwrap().harness = Some("t3code".into());
+        let mut tracking = crate::t3::Tracking::default();
+        tracking.source = "t3code:local:remote:peer:".into();
+        state.t3_threads.insert(id.into(), tracking);
+        reap_ended_sessions(&mut state, now, |_| false);
+        assert_eq!(state.sessions[id].status, Status::NeedsHelp);
     }
 
     #[test]

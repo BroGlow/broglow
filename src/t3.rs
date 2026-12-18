@@ -40,6 +40,9 @@ pub struct Tracking {
     /// Keep this cutoff after unarchiving until a new user message arrives.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     archived_at: Option<String>,
+    // Omitted from the active list, but still awaiting an archive lookup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    missing_since: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offline_at: Option<String>,
     // On the local @providers record, the start of continuous observation.
@@ -47,8 +50,18 @@ pub struct Tracking {
     online_since: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub provider_sessions: Vec<ProviderSession>,
+    // Stored only on the source's @providers record. The tray and a dashboard
+    // may share state while monitoring different T3 homes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    reader_pids: Vec<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub question_skipped_id: Option<String>,
+}
+
+impl Tracking {
+    pub(crate) fn online_peer(&self) -> bool {
+        remote::is_remote_source(&self.source) && self.offline_at.is_none()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -110,11 +123,26 @@ fn sources() -> Vec<Source> {
         paths.extend([home.join(".t3-yandex"), home.join(".t3")]);
     }
     let mut seen = HashSet::new();
-    paths
+    let mut data_dirs = HashSet::new();
+    let mut candidates: Vec<_> = paths
         .into_iter()
         .map(Source::new)
         .flat_map(|source| [source.clone(), source.development()])
+        .collect();
+    // Prefer the real installation over a symlink so app identity and
+    // dismissal history stay stable when another distribution adds an alias.
+    candidates.sort_by_key(|s| s.home.is_symlink() || s.data().is_symlink());
+    candidates
+        .into_iter()
         .filter(|source| seen.insert(source.key.clone()))
+        .filter(|source| {
+            data_dirs.insert(
+                source
+                    .data()
+                    .canonicalize()
+                    .unwrap_or_else(|_| source.data()),
+            )
+        })
         .collect()
 }
 
@@ -164,6 +192,7 @@ struct Snapshot {
     unreadable_threads: HashSet<String>,
     // On large local databases, skip this many lower-priority rows next time.
     next_offset: usize,
+    unchecked_threads: HashSet<String>,
     provider_sessions: Vec<ProviderSession>,
 }
 
@@ -378,12 +407,19 @@ fn poll_sources() {
         // Re-read under the writer lock. A hook may have changed state
         // since the optimistic comparison, or may still own the lock.
         let Ok(Some(updated)) = crate::hook::try_update_state(|state| {
-            let retired = retire_unselected_sources(state, &selected_keys);
-            apply_snapshots_at(state, &snapshots, now) || retired
+            let updated = apply_snapshots_at(state, &snapshots, now);
+            retire_unselected_sources(state, &selected_keys) || updated
         }) else {
             return;
         };
-        if complete {
+        // Recheck other readers' liveness even without database writes.
+        if complete
+            && updated
+                .state
+                .t3_threads
+                .values()
+                .all(|t| t.reader_pids.iter().all(|pid| *pid == std::process::id()))
+        {
             cache.applied = Some(Applied {
                 state: crate::state::StateKey::new(updated.contents, &updated.state, updated.keep),
                 sources: snapshots
@@ -646,15 +682,21 @@ pub(crate) fn hook_hosted(harness: Option<&str>) -> Option<bool> {
 }
 
 fn native_sessions(connection: &Connection) -> anyhow::Result<Vec<ProviderSession>> {
+    let silent = silent_run("r");
     let sql = format!(
         "SELECT json_extract(pt.payload_json, '$.nativeThreadRef.driver'),
                 json_extract(pt.payload_json, '$.nativeThreadRef.nativeId')
          FROM {PREFIX}provider_threads pt JOIN {PREFIX}threads t ON t.thread_id = pt.thread_id
          WHERE json_extract(pt.payload_json, '$.nativeThreadRef.strength') = 'strong'
-           AND json_extract(pt.payload_json, '$.nativeThreadRef.nativeId') IS NOT NULL
+           AND json_type(pt.payload_json, '$.nativeThreadRef.driver') = 'text'
+           AND json_type(pt.payload_json, '$.nativeThreadRef.nativeId') = 'text'
            AND (json_extract(pt.payload_json, '$.firstRunOrdinal') IS NOT NULL
                 OR json_extract(pt.payload_json, '$.ownerNodeId') IS NOT NULL
-                OR json_extract(t.payload_json, '$.lineage.relationshipToParent') = 'subagent')
+                OR json_extract(t.payload_json, '$.lineage.relationshipToParent') = 'subagent'
+                OR json_extract(t.payload_json, '$.lineage.sideChat') = 1
+                OR EXISTS (SELECT 1 FROM {PREFIX}runs r WHERE r.thread_id = pt.thread_id
+                     AND json_extract(r.payload_json, '$.providerThreadId') = pt.provider_thread_id
+                     AND NOT {silent}))
          LIMIT ?1"
     );
     let mut statement = connection.prepare(&sql)?;
@@ -669,6 +711,9 @@ fn native_sessions(connection: &Connection) -> anyhow::Result<Vec<ProviderSessio
             "codex" => "codex",
             "claudeAgent" => "claude",
             "opencode" => "opencode",
+            // ACP instance names are configurable. Keep the driver's namespace
+            // until a hosted hook identifies the agent and its native ID.
+            "acpRegistry" => "acpRegistry",
             _ => continue,
         };
         if !id.is_empty() {
@@ -688,6 +733,8 @@ struct Facts {
     latest: Option<Run>,
     active: Option<Run>,
     request: Option<Request>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    other_pending: Vec<Request>,
     card: Option<(String, String, String)>,
     message: Option<(String, String)>,
     item: Option<(String, String, String)>,
@@ -759,7 +806,7 @@ fn read_run(connection: &Connection, thread: &str, active: bool) -> rusqlite::Re
                  ), limited AS (
                     SELECT e.run_id FROM executed e WHERE e.status = 'failed' AND (
                       SELECT json_extract(i.payload_json, '$.failure.class') FROM {PREFIX}turn_items i WHERE i.run_id = e.run_id
-                        AND i.node_id IS json_extract(e.payload_json, '$.rootNodeId')
+                        AND i.node_id = json_extract(e.payload_json, '$.rootNodeId')
                         AND i.type = 'error' AND i.status = 'failed'
                         ORDER BY julianday(i.updated_at) DESC, i.ordinal DESC, i.turn_item_id DESC LIMIT 1) = 'usage_limit'
                  )
@@ -796,8 +843,10 @@ fn waiting_cards(connection: &Connection) -> rusqlite::Result<rusqlite::CachedSt
              OR (i.type = 'link_request' AND NOT EXISTS (
                  SELECT 1 FROM {PREFIX}messages m WHERE m.thread_id = i.thread_id AND m.role = 'user'
                    AND json_extract(m.payload_json, '$.createdBy') = 'user'
-                   AND julianday(m.updated_at) > julianday(COALESCE(json_extract(i.payload_json, '$.startedAt'), i.updated_at)))))
-         ORDER BY i.updated_at DESC LIMIT 1"
+                   AND julianday(COALESCE(json_extract(m.payload_json, '$.createdAt'), m.updated_at))
+                     > julianday(COALESCE(json_extract(i.payload_json, '$.startedAt'), i.updated_at)))))
+         ORDER BY julianday(COALESCE(json_extract(i.payload_json, '$.startedAt'), i.updated_at)) DESC,
+                  i.turn_item_id LIMIT 1"
     ))
 }
 
@@ -828,9 +877,10 @@ fn thread_facts(connection: &Connection, thread: &str) -> anyhow::Result<Facts> 
         [thread], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
     ).optional()?.filter(|(_, at)| DateTime::parse_from_rfc3339(at).is_ok());
     let failure = if let Some(run) = &latest {
-        connection.prepare_cached(&format!("SELECT json_extract(i.payload_json, '$.failure.class'), json_extract(i.payload_json, '$.failure.code')
+        connection.prepare_cached(&format!("SELECT COALESCE(CAST(json_extract(i.payload_json, '$.failure.class') AS TEXT), ''),
+                             CAST(json_extract(i.payload_json, '$.failure.code') AS TEXT)
                 FROM {PREFIX}turn_items i JOIN {PREFIX}runs r ON r.run_id=i.run_id
-                WHERE i.thread_id=?1 AND i.run_id=?2 AND i.node_id IS json_extract(r.payload_json, '$.rootNodeId')
+                WHERE i.thread_id=?1 AND i.run_id=?2 AND i.node_id = json_extract(r.payload_json, '$.rootNodeId')
                   AND i.type='error' AND i.status='failed'
                 ORDER BY i.ordinal DESC, julianday(i.updated_at) DESC, i.turn_item_id DESC LIMIT 1"))?.query_row(
             rusqlite::params![thread, run.id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
@@ -838,25 +888,41 @@ fn thread_facts(connection: &Connection, thread: &str) -> anyhow::Result<Facts> 
     } else {
         None
     };
-    let request = connection
-        .prepare_cached(&format!(
-            "SELECT runtime_request_id, kind, status, created_at, resolved_at,
-                        json_extract(payload_json, '$.responseCapability.type')
-                 FROM {PREFIX}runtime_requests WHERE thread_id = ?1
-                 ORDER BY (status = 'pending') DESC,
-                          (status = 'pending' AND kind = 'user_input'), created_at DESC LIMIT 1"
-        ))?
-        .query_row([thread], |row| {
-            Ok(Request {
-                id: row.get(0)?,
-                kind: row.get(1)?,
-                status: row.get(2)?,
-                created: row.get(3)?,
-                resolved: row.get(4)?,
-                capability: row.get(5)?,
-            })
-        })
-        .optional()?;
+    // Keep every pending request in the activity hash. A command has display
+    // priority, but a second question still counts as new activity.
+    let mut requests = connection.prepare_cached(&format!(
+        "SELECT runtime_request_id, kind, status, created_at, resolved_at,
+                json_extract(payload_json, '$.responseCapability.type')
+         FROM {PREFIX}runtime_requests WHERE thread_id = ?1
+         ORDER BY (status = 'pending') DESC,
+                  (status = 'pending' AND kind = 'user_input'), julianday(created_at) DESC, runtime_request_id"
+    ))?;
+    let mut rows = requests.query([thread])?;
+    let mut request = None;
+    let mut other_pending = Vec::new();
+    while let Some(row) = rows.next()? {
+        let status: String = row.get(2)?;
+        let pending = status == "pending";
+        if request.is_some() && !pending {
+            break;
+        }
+        let item = Request {
+            id: row.get(0)?,
+            kind: row.get(1)?,
+            status,
+            created: row.get(3)?,
+            resolved: row.get(4)?,
+            capability: row.get(5)?,
+        };
+        if request.is_none() {
+            request = Some(item);
+        } else {
+            other_pending.push(item);
+        }
+        if !pending {
+            break;
+        }
+    }
     let card = waiting_cards(connection)?
         .query_row([thread], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
         .optional()?;
@@ -921,6 +987,7 @@ fn thread_facts(connection: &Connection, thread: &str) -> anyhow::Result<Facts> 
         latest,
         active,
         request,
+        other_pending,
         card,
         message,
         item,
@@ -941,10 +1008,14 @@ impl Facts {
         pending_guest: bool,
     ) -> Option<DateTime<Utc>> {
         let until = until?;
-        let request_wakes = self.request.as_ref().is_some_and(|request| {
-            request.status == "pending"
-                && (request.kind != "user_input" || newer_time(&request.created, snoozed_at))
-        });
+        let request_wakes = self
+            .request
+            .iter()
+            .chain(&self.other_pending)
+            .any(|request| {
+                request.status == "pending"
+                    && (request.kind != "user_input" || newer_time(&request.created, snoozed_at))
+            });
         let card_wakes = self
             .card
             .as_ref()
@@ -1016,7 +1087,7 @@ impl Facts {
             times.extend(run.completed.as_deref());
             times.extend(run.started.as_deref());
         }
-        if let Some(request) = &self.request {
+        for request in self.request.iter().chain(&self.other_pending) {
             times.push(&request.created);
             times.extend(request.resolved.as_deref());
         }
@@ -1040,8 +1111,27 @@ impl Facts {
 
 fn retire_unselected_sources(state: &mut HookState, selected: &[String]) -> bool {
     let mut changed = false;
+    let mut watched = selected.to_vec();
+    let pid = std::process::id();
     for (id, tracking) in &mut state.t3_threads {
+        if id.strip_prefix(&tracking.source) != Some("@providers") {
+            continue;
+        }
+        let readers = &mut tracking.reader_pids;
+        let old_len = readers.len();
+        readers.retain(|p| crate::terminal::is_alive(*p));
+        changed |= readers.len() != old_len;
         if selected.iter().any(|key| tracking.source.starts_with(key)) {
+            if !readers.contains(&pid) {
+                readers.push(pid);
+                changed = true;
+            }
+        } else if !readers.is_empty() {
+            watched.push(tracking.source.clone());
+        }
+    }
+    for (id, tracking) in &mut state.t3_threads {
+        if watched.iter().any(|key| tracking.source.starts_with(key)) {
             continue;
         }
         if !tracking.provider_sessions.is_empty() {
@@ -1069,6 +1159,8 @@ fn apply_snapshots_at(state: &mut HookState, snapshots: &[Snapshot], now: DateTi
         let hidden_native_ids: HashSet<&str> = snapshot
             .provider_sessions
             .iter()
+            // Generic ACP IDs are not unprefixed BroGlow alert IDs.
+            .filter(|provider| provider.harness != "acpRegistry")
             .filter(|provider| {
                 state.sessions.get(&provider.id).is_none_or(|session| {
                     session.t3_hosted != Some(false)
@@ -1082,6 +1174,7 @@ fn apply_snapshots_at(state: &mut HookState, snapshots: &[Snapshot], now: DateTi
         if !local_online
             && snapshot.threads.is_empty()
             && snapshot.provider_sessions.is_empty()
+            && snapshot.archived_threads.is_empty()
             && !state
                 .t3_threads
                 .values()
@@ -1097,6 +1190,11 @@ fn apply_snapshots_at(state: &mut HookState, snapshots: &[Snapshot], now: DateTi
         let native = Tracking {
             source: snapshot.source.clone(),
             online_since: local_online.then_some(observed_since.unwrap_or(now)),
+            reader_pids: state
+                .t3_threads
+                .get(&native_id)
+                .map(|t| t.reader_pids.clone())
+                .unwrap_or_default(),
             dismissed: true,
             offline_at: (!snapshot.online).then(|| {
                 state
@@ -1126,6 +1224,27 @@ fn apply_snapshots_at(state: &mut HookState, snapshots: &[Snapshot], now: DateTi
                 changed = true;
             }
         }
+        // The first poll may already find this thread archived. Restoring
+        // history alone must not count as a new user message.
+        for (id, at) in &snapshot.archived_threads {
+            let tracking = state
+                .t3_threads
+                .entry(id.clone())
+                .or_insert_with(|| Tracking {
+                    source: snapshot.source.clone(),
+                    ..Default::default()
+                });
+            if tracking.source != snapshot.source {
+                continue;
+            }
+            if tracking.archived_at.as_ref() != Some(at) {
+                tracking.archived_at = Some(at.clone());
+                tracking.missing_since = None;
+                tracking.settled = false;
+                changed = true;
+            }
+            changed |= state.sessions.remove(id).is_some();
+        }
         let ids: HashSet<&str> = snapshot
             .threads
             .iter()
@@ -1137,20 +1256,29 @@ fn apply_snapshots_at(state: &mut HookState, snapshots: &[Snapshot], now: DateTi
             .and_then(|tracking| tracking.offline_at.clone());
         for (id, tracking) in &mut state.t3_threads {
             if tracking.source == snapshot.source && !ids.contains(id.as_str()) {
-                if snapshot.unreadable_threads.contains(id) {
+                if snapshot.archived_threads.contains_key(id)
+                    || snapshot.unreadable_threads.contains(id)
+                {
                     continue;
                 }
-                if let Some(at) = snapshot.archived_threads.get(id) {
-                    if tracking.archived_at.as_ref() != Some(at) {
-                        tracking.archived_at = Some(at.clone());
-                        tracking.settled = false;
+                if snapshot.unchecked_threads.contains(id) {
+                    if tracking.missing_since.is_none() {
+                        // Use the peer's clock when comparing a later prompt.
+                        tracking.missing_since = Some(
+                            state
+                                .sessions
+                                .get(id)
+                                .map(|session| session.last_updated.clone())
+                                .unwrap_or_else(|| now.to_rfc3339()),
+                        );
                         changed = true;
                     }
                     changed |= state.sessions.remove(id).is_some();
                     continue;
                 }
                 if snapshot.settled_threads.contains(id) {
-                    if state.sessions.remove(id).is_some() {
+                    let was_missing = tracking.missing_since.take().is_some();
+                    if state.sessions.remove(id).is_some() || was_missing {
                         tracking.settled = true;
                         changed = true;
                     }
@@ -1181,6 +1309,7 @@ fn apply_snapshots_at(state: &mut HookState, snapshots: &[Snapshot], now: DateTi
             snapshot.settled_threads.contains(id)
                 || snapshot.archived_threads.contains_key(id)
                 || snapshot.deleted_threads.contains(id)
+                || snapshot.unchecked_threads.contains(id)
                 || snoozed_ids.contains(id.as_str())
         };
         if state
@@ -1214,22 +1343,35 @@ fn apply_snapshots_at(state: &mut HookState, snapshots: &[Snapshot], now: DateTi
                 previous.and_then(|tracking| tracking.snoozed_capacity_id.as_deref());
             let capacity_seen_while_snoozed =
                 capacity_id.is_some() && capacity_id == snoozed_capacity_id;
-            let archive_cutoff = previous.and_then(|tracking| tracking.archived_at.as_deref());
-            let new_message = archive_cutoff.is_some_and(|at| {
+            // If history reappears before the archive lookup, reopening alone
+            // must not revive it. Only a confirmed archive can hide live work.
+            let confirmed = previous.and_then(|t| t.archived_at.as_deref());
+            let missing = previous
+                .and_then(|t| t.missing_since.as_deref())
+                .filter(|_| thread.session.status == Status::Inactive);
+            let new_message = confirmed.or(missing).is_some_and(|at| {
                 thread
                     .latest_user_at
                     .as_deref()
                     .is_some_and(|user| newer_time(user, Some(at)))
             });
-            let archived_at = archive_cutoff.filter(|_| !new_message);
+            let archived_at = confirmed.filter(|_| !new_message);
+            let missing_since = missing.filter(|_| !new_message);
             let dismissed = previous.is_some_and(|tracking| tracking.dismissed)
                 && !new_activity
                 && !new_message;
+            // An offline row can have been pruned as Done while the source
+            // still has a blocking request. Respect explicit dismissals.
+            let reconnected = previous
+                .is_some_and(|t| t.offline_at.is_some() || t.missing_since.is_some())
+                && matches!(thread.session.status, Status::Active | Status::NeedsHelp);
             let should_show = archived_at.is_none()
+                && missing_since.is_none()
                 && !dismissed
                 && (new_activity
                     || new_message
                     || was_settled
+                    || reconnected
                     || was_snoozed
                     || state.sessions.contains_key(&thread.id));
             let already_tracked = previous.is_some();
@@ -1250,9 +1392,11 @@ fn apply_snapshots_at(state: &mut HookState, snapshots: &[Snapshot], now: DateTi
                     None
                 },
                 archived_at: archived_at.map(str::to_owned),
+                missing_since: missing_since.map(str::to_owned),
                 offline_at: None,
                 online_since: None,
                 provider_sessions: Vec::new(),
+                reader_pids: Vec::new(),
                 question_skipped_id: thread
                     .question_expiry
                     .as_ref()
@@ -1660,6 +1804,17 @@ mod tests {
             [LATER],
         ).unwrap();
         assert_eq!(status(&connection, &source), Status::NeedsHelp);
+        connection
+            .execute(
+                "UPDATE orchestration_v2_projection_messages SET payload_json = ?1",
+                [json!({"createdBy":"user","createdAt":"2026-11-06T09:59:00Z"}).to_string()],
+            )
+            .unwrap();
+        assert_eq!(
+            status(&connection, &source),
+            Status::NeedsHelp,
+            "editing an older message is not a reply"
+        );
         connection.execute("UPDATE orchestration_v2_projection_messages SET payload_json = '{\"createdBy\":\"user\"}'", []).unwrap();
         assert_eq!(status(&connection, &source), Status::Inactive);
     }
@@ -1876,6 +2031,84 @@ mod tests {
         assert_eq!(state.sessions[&id].harness.as_deref(), Some("t3code"));
         assert_eq!(state.sessions[&id].status, Status::Active);
         assert_eq!(state.sessions[&id].last_updated, updated);
+    }
+
+    #[test]
+    fn incomplete_native_reference_cannot_block_other_providers() {
+        let (_directory, source, connection) = fixture();
+        for (id, driver) in [
+            ("bad", json!(null)),
+            ("used", json!("acpRegistry")),
+            ("unused", json!("acpRegistry")),
+        ] {
+            connection.execute(
+                "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?1,'thread',?2)",
+                params![id,json!({"firstRunOrdinal":(id=="bad").then_some(1),"nativeThreadRef":{"driver":driver,"nativeId":id,"strength":"strong"}}).to_string()]
+            ).unwrap();
+        }
+        add_run(
+            &connection,
+            "run",
+            1,
+            "running",
+            json!({"providerThreadId":"used"}),
+        );
+        let snapshot = read_snapshot(&connection, &source).unwrap();
+        assert_eq!(snapshot.threads[0].session.status, Status::Active);
+        assert_eq!(snapshot.provider_sessions.len(), 1);
+        assert_eq!(snapshot.provider_sessions[0].id, "used");
+    }
+
+    #[test]
+    fn unscoped_failure_does_not_confirm_root_capacity() {
+        let (_directory, source, connection) = fixture();
+        add_run(&connection, "run", 1, "failed", json!({}));
+        connection.execute(
+            "INSERT INTO orchestration_v2_projection_turn_items VALUES ('error','thread','run',NULL,'error',1,'failed',?1,?2)",
+            params![AT,json!({"failure":{"class":"provider_error","code":"serverOverloaded"}}).to_string()]
+        ).unwrap();
+        let snapshot = read_snapshot(&connection, &source).unwrap();
+        assert!(snapshot.threads[0].capacity_alert.is_none());
+        assert_eq!(
+            snapshot.threads[0].session.notification_type.as_deref(),
+            Some("t3code_error")
+        );
+    }
+
+    #[test]
+    fn incomplete_error_does_not_abort_poll_or_raise_capacity_alert() {
+        let (_directory, source, connection) = fixture();
+        add_run(
+            &connection,
+            "run",
+            1,
+            "failed",
+            json!({"rootNodeId":"root"}),
+        );
+        add_thread(&connection, "other", json!({}));
+        connection.execute(
+            "INSERT INTO orchestration_v2_projection_turn_items VALUES ('error','thread','run','root','error',1,'failed',?1,?2)",
+            params![AT, json!({"failure":{"code":"serverOverloaded"}}).to_string()],
+        ).unwrap();
+        let snapshot = read_snapshot(&connection, &source).unwrap();
+        assert_eq!(snapshot.threads.len(), 2);
+        assert!(snapshot.threads.iter().all(|t| t.capacity_alert.is_none()));
+    }
+
+    #[test]
+    fn side_chat_provider_suppresses_its_hosted_hook_without_an_ordinal() {
+        let (_directory, source, connection) = fixture();
+        add_thread(&connection, "side", json!({"lineage":{"sideChat":true}}));
+        connection.execute(
+            "INSERT INTO orchestration_v2_projection_provider_threads VALUES ('side-provider','side',?1)",
+            [json!({"nativeThreadRef":{"driver":"acpRegistry","nativeId":"side-id","strength":"strong"}}).to_string()],
+        ).unwrap();
+        let snapshot = read_snapshot(&connection, &source).unwrap();
+        assert_eq!(snapshot.threads.len(), 1);
+        assert!(snapshot
+            .provider_sessions
+            .iter()
+            .any(|p| p.harness == "acpRegistry" && p.id == "side-id"));
     }
 
     #[test]
@@ -2439,6 +2672,8 @@ mod tests {
             )
             .unwrap();
         let archived = snapshot();
+        let mut cold = HookState::default();
+        apply_snapshots(&mut cold, std::slice::from_ref(&archived));
         apply_snapshots(&mut state, &[archived]);
         assert!(!state.sessions.contains_key(id));
         let mut state: HookState = serde_json::from_value(json!(state)).unwrap();
@@ -2458,6 +2693,8 @@ mod tests {
         }
         apply_snapshots(&mut state, &[snapshot()]);
         assert!(!state.sessions.contains_key(id));
+        apply_snapshots(&mut cold, &[snapshot()]);
+        assert!(!cold.sessions.contains_key(id), "first seen while archived");
 
         connection.execute(
             "INSERT INTO orchestration_v2_projection_messages VALUES ('new-message', 'thread', 'user', ?1, ?2, 'run')",
@@ -2466,6 +2703,8 @@ mod tests {
         apply_snapshots(&mut state, &[snapshot()]);
         assert_eq!(state.sessions[id].name.as_deref(), Some("Renamed"));
         assert!(state.t3_threads[id].archived_at.is_none());
+        apply_snapshots(&mut cold, &[snapshot()]);
+        assert!(cold.sessions.contains_key(id));
     }
 
     #[test]
@@ -2800,6 +3039,77 @@ mod tests {
     }
 
     #[test]
+    fn pending_questions_and_cards_wake_by_start_time_even_if_older_items_change() {
+        let (_dir, source, db) = fixture();
+        db.execute(
+            "UPDATE orchestration_v2_projection_threads SET payload_json=?1",
+            [json!({"snoozedAt":"2026-11-06T10:00:00.300Z","snoozedUntil":LATER}).to_string()],
+        )
+        .unwrap();
+        let newer = "2026-11-06T10:00:00.810Z";
+        let asleep = || {
+            read_snapshot(&db, &source).unwrap().threads[0]
+                .snoozed_until
+                .is_some()
+        };
+        for (id, at) in [("old", AT), ("new", newer)] {
+            db.execute("INSERT INTO orchestration_v2_projection_runtime_requests VALUES (?1,'thread','user_input','pending',?2,NULL,'{}')",params![id,at]).unwrap();
+            assert_eq!(asleep(), id == "old");
+        }
+        db.execute(
+            "DELETE FROM orchestration_v2_projection_runtime_requests",
+            [],
+        )
+        .unwrap();
+        for (id, at, edit) in [("old", AT, LATER), ("new", newer, newer)] {
+            db.execute("INSERT INTO orchestration_v2_projection_turn_items VALUES (?1,'thread','r','root','link_request',1,'waiting',?2,?3)",
+                params![id,edit,json!({"startedAt":at}).to_string()]).unwrap();
+            assert_eq!(asleep(), id == "old");
+        }
+    }
+
+    #[test]
+    fn a_new_question_breaks_dismissal_and_still_pending_work_recovers_after_pruning() {
+        let (_dir, source, db) = fixture();
+        let mut state = HookState::default();
+        for (id, kind, at) in [("first", "command", AT), ("second", "user_input", LATER)] {
+            db.execute("INSERT INTO orchestration_v2_projection_runtime_requests VALUES (?1,'thread',?2,'pending',?3,NULL,'{}')",
+                       params![id,kind,at]).unwrap();
+            let snap = read_snapshot(&db, &source).unwrap();
+            let key = snap.threads[0].id.clone();
+            apply_snapshots(&mut state, std::slice::from_ref(&snap));
+            assert_eq!(state.sessions[&key].status, Status::NeedsHelp);
+            apply_snapshots(
+                &mut state,
+                &[Snapshot {
+                    source: source.key.clone(),
+                    ..Default::default()
+                }],
+            );
+            state.sessions.remove(&key);
+            apply_snapshots(&mut state, std::slice::from_ref(&snap));
+            assert_eq!(state.sessions[&key].status, Status::NeedsHelp);
+            dismiss(&mut state, &key);
+            state.sessions.remove(&key);
+            apply_snapshots(&mut state, &[snap]);
+            assert!(!state.sessions.contains_key(&key));
+        }
+    }
+
+    #[test]
+    fn active_reader_protects_its_home_from_other_readers() {
+        let (_dir, source, db) = fixture();
+        add_run(&db, "run", 1, "running", json!({}));
+        let snap = read_snapshot(&db, &source).unwrap();
+        let key = snap.threads[0].id.clone();
+        let mut state = HookState::default();
+        apply_snapshots(&mut state, &[snap]);
+        retire_unselected_sources(&mut state, std::slice::from_ref(&source.key));
+        retire_unselected_sources(&mut state, &["different:".into()]);
+        assert_eq!(state.sessions[&key].status, Status::Active);
+    }
+
+    #[test]
     fn dismissal_survives_serialization_rename_and_retention_until_activity() {
         let (_directory, source, connection) = fixture();
         add_run(&connection, "run", 1, "completed", json!({}));
@@ -3051,7 +3361,15 @@ mod tests {
                 .as_deref(),
             Some("com.t3tools.t3code.dev")
         );
-        assert_ne!(found[0].key, Source::new(base).key);
+        assert_ne!(found[0].key, Source::new(base.clone()).key);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(base.join("dev"), base.join("userdata")).unwrap();
+            let other = base.with_file_name(".t3-yandex");
+            std::fs::create_dir_all(&other).unwrap();
+            std::os::unix::fs::symlink(base.join("dev"), other.join("userdata")).unwrap();
+            assert_eq!(sources().iter().filter(|s| s.data().is_dir()).count(), 1);
+        }
     }
 
     #[cfg(unix)]
