@@ -60,11 +60,59 @@ fn icon_for(agg: Aggregate) -> anyhow::Result<Icon> {
 // Daemon liveness / start — used by the TUI's `t` key and tray status chip
 // ---------------------------------------------------------------------------
 
-/// Whether a tray daemon is already running (launchd-managed or foreground).
-/// Matched on the command line (`… broglow menubar`) so the TUI process
-/// itself never counts.
+/// Darwin reports flock conflicts through F_GETLK. Merely query the
+/// existing lock: taking it, even briefly, could prevent a tray launch.
+#[cfg(target_os = "macos")]
+fn tray_lock_held(path: &std::path::Path) -> std::io::Result<bool> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let file = match std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let mut query = libc::flock {
+        l_type: libc::F_RDLCK as _,
+        l_whence: libc::SEEK_SET as _,
+        l_start: 0,
+        l_len: 0,
+        l_pid: 0,
+    };
+    // SAFETY: F_GETLK fills the writable flock while the descriptor is live.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &mut query) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(query.l_type != libc::F_UNLCK as libc::c_short)
+}
+
+/// Whether a login or foreground tray is running. On macOS avoid spawning
+/// a system-wide process listing on every dashboard status check.
 #[cfg(unix)]
 pub fn is_running() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let paths = [
+            instance_lock_path(),
+            config::data_dir().join(".menubar.lock"),
+            config::default_data_dir().join(".menubar.lock"),
+        ];
+        let mut failed = false;
+        for path in paths {
+            match tray_lock_held(&path) {
+                Ok(true) => return true,
+                Ok(false) => {}
+                Err(_) => failed = true,
+            }
+        }
+        if !failed {
+            return false;
+        }
+    }
     let Ok(out) = std::process::Command::new("ps")
         .args(["-axo", "command="])
         .output()
@@ -92,6 +140,22 @@ fn is_menubar_cmdline(line: &str) -> bool {
 mod cmdline_tests {
     use super::is_menubar_cmdline;
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn dashboard_probe_observes_tray_lifetime_without_taking_the_lock() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("tray.lock");
+        assert!(!super::tray_lock_held(&path).unwrap());
+        assert!(!path.exists());
+        let tray = std::fs::File::create_new(&path).unwrap();
+        tray.try_lock().unwrap();
+        assert!(super::tray_lock_held(&path).unwrap());
+        assert!(std::fs::File::open(&path).unwrap().try_lock().is_err());
+        drop(tray);
+        assert!(!super::tray_lock_held(&path).unwrap());
+        std::fs::File::open(&path).unwrap().try_lock().unwrap();
+    }
+
     #[test]
     fn tray_respects_legacy_locks_in_default_and_custom_data_dirs() {
         const NAME: &str =
@@ -112,8 +176,12 @@ mod cmdline_tests {
             std::fs::create_dir_all(&dir).unwrap();
             let old = std::fs::File::create_new(dir.join(".menubar.lock")).unwrap();
             old.lock().unwrap();
+            #[cfg(target_os = "macos")]
+            assert!(super::is_running());
             assert!(super::acquire_instance_lock().is_err());
             drop(old);
+            #[cfg(target_os = "macos")]
+            assert!(!super::is_running());
             let _current = super::acquire_instance_lock().unwrap();
             let old = std::fs::File::open(dir.join(".menubar.lock")).unwrap();
             assert!(matches!(
@@ -129,6 +197,8 @@ mod cmdline_tests {
         if let Ok(mode) = std::env::var("BROGLOW_TEST_TRAY_LOCK") {
             assert!(!crate::already_set_up());
             if mode == "second" {
+                #[cfg(target_os = "macos")]
+                assert!(super::is_running());
                 assert!(super::acquire_instance_lock().is_err());
                 return;
             }
