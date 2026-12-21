@@ -79,25 +79,28 @@ pub fn homebrew() -> Option<PathBuf> {
         .map(|prefix| prefix.join("bin/brew"))
 }
 
-/// `brew update && brew upgrade broglow && broglow install`, detached:
-/// `install` restarts the tray that launched it. Output goes to a log next to
-/// the config. The explicit `update` matters: `upgrade` refreshes taps on its
-/// own at most once a day, so right after a release it would reinstall the
-/// version already present.
-pub fn upgrade_with_homebrew(brew: &Path) -> Result<PathBuf> {
-    let log = crate::config::config_file_path().with_file_name("update.log");
-    std::fs::create_dir_all(log.parent().unwrap())?;
-    let script = format!(
-        "\"{brew}\" update --quiet && \"{brew}\" upgrade broglow && \"{bin}\" install",
-        brew = brew.display(),
-        bin = brew.with_file_name("broglow").display()
-    );
+/// Run on a worker thread. A successful install normally restarts this tray
+/// before we return, but a failed one needs to report back to Settings.
+pub fn upgrade_with_homebrew() -> Result<()> {
+    let brew =
+        homebrew().context("Homebrew installation not found. Download the release instead.")?;
+    let dir = crate::config::data_dir();
+    std::fs::create_dir_all(&dir).with_context(|| format!("Cannot create {}", dir.display()))?;
+    run_homebrew_upgrade(&brew, &dir.join("update.log"))
+}
+
+fn run_homebrew_upgrade(brew: &Path, log: &Path) -> Result<()> {
     // One handle, cloned: separate descriptors keep separate offsets, so
     // stdout would overwrite what stderr already appended.
-    let file = std::fs::File::create(&log)?;
+    let file =
+        std::fs::File::create(log).with_context(|| format!("Cannot write {}", log.display()))?;
+    // Explicitly refresh the tap: upgrade alone can use yesterday's formula.
     let mut cmd = Command::new("/bin/sh");
     cmd.arg("-c")
-        .arg(script)
+        .arg(r#""$1" update --quiet && "$1" upgrade broglow && "$2" install"#)
+        .arg("broglow-update")
+        .arg(brew)
+        .arg(brew.with_file_name("broglow"))
         .stdin(Stdio::null())
         .stdout(file.try_clone()?)
         .stderr(file);
@@ -106,8 +109,13 @@ pub fn upgrade_with_homebrew(brew: &Path) -> Result<PathBuf> {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    cmd.spawn().context("Starting the Homebrew upgrade")?;
-    Ok(log)
+    let status = cmd.status().context("Running the Homebrew upgrade")?;
+    anyhow::ensure!(
+        status.success(),
+        "Update failed ({status}). See {}.",
+        log.display()
+    );
+    Ok(())
 }
 
 /// Open a web page in the default browser.
@@ -138,6 +146,36 @@ pub fn open_url(url: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn homebrew_upgrade_reports_failed_install_and_can_retry() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let brew = dir.path().join("brew");
+        let bin = dir.path().join("broglow");
+        let log = dir.path().join("update.log");
+        std::fs::write(&brew, "#!/bin/sh\necho \"$@\"\n").unwrap();
+        std::fs::write(&bin, "#!/bin/sh\necho \"$@ failed\" >&2\nexit 1\n").unwrap();
+        for path in [&brew, &bin] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        let error = run_homebrew_upgrade(&brew, &log).unwrap_err();
+        assert!(error.to_string().contains("update.log"));
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "update --quiet\nupgrade broglow\ninstall failed\n"
+        );
+
+        std::fs::write(&bin, "#!/bin/sh\necho \"$@\"\n").unwrap();
+        run_homebrew_upgrade(&brew, &log).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "update --quiet\nupgrade broglow\ninstall\n"
+        );
+    }
 
     #[test]
     fn the_redirect_names_the_release() {

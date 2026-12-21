@@ -296,6 +296,7 @@ struct UpdatePayload {
     /// This Mac installed BroGlow through Homebrew: the upgrade button applies.
     homebrew: bool,
     upgrading: bool,
+    upgrade_error: Option<String>,
 }
 
 /// Update-check state the tray keeps between pushes.
@@ -306,6 +307,23 @@ pub(crate) struct UpdateState {
     pub(crate) latest: Option<crate::update::Latest>,
     pub(crate) error: Option<String>,
     pub(crate) upgrading: bool,
+    upgrade_error: Option<String>,
+}
+
+impl UpdateState {
+    pub(crate) fn begin_upgrade(&mut self) -> bool {
+        if self.upgrading || self.checking {
+            return false;
+        }
+        self.upgrading = true;
+        self.upgrade_error = None;
+        true
+    }
+
+    pub(crate) fn finish_upgrade(&mut self, result: Result<(), String>) {
+        self.upgrading = false;
+        self.upgrade_error = result.err();
+    }
 }
 
 /// Physical status-lamp state for the footer connection indicator.
@@ -564,10 +582,11 @@ impl Popover {
         self.push_state();
     }
 
-    /// The update check answered; a failure only clears "checking".
+    /// Keep a failed release check separate from a failed installation.
     pub fn update_checked(&mut self, result: Result<crate::update::Latest, String>) {
         self.update.checking = false;
         self.update.checked = true;
+        self.update.upgrade_error = None;
         match result {
             Ok(latest) => {
                 self.update.latest = Some(latest);
@@ -889,6 +908,7 @@ fn build_payload(
                 error: update.error.clone(),
                 homebrew: crate::update::homebrew().is_some(),
                 upgrading: update.upgrading,
+                upgrade_error: update.upgrade_error.clone(),
             },
         },
         lamp: LampPayload {
@@ -1040,6 +1060,29 @@ mod tests {
     use crate::config::Config;
     use crate::state::{HookState, SessionStatus, Status};
     use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn failed_upgrade_keeps_the_release_and_allows_one_retry_at_a_time() {
+        let mut update = super::UpdateState {
+            latest: Some(crate::update::Latest {
+                version: "1.6.0".into(),
+                url: "https://github.com/BroGlow/broglow/releases/tag/v1.6.0".into(),
+            }),
+            ..Default::default()
+        };
+        assert!(update.begin_upgrade());
+        assert!(!update.begin_upgrade());
+        update.finish_upgrade(Err("install failed".into()));
+        assert!(!update.upgrading);
+        assert_eq!(update.upgrade_error.as_deref(), Some("install failed"));
+        assert!(update.error.is_none());
+        assert_eq!(update.latest.as_ref().unwrap().version, "1.6.0");
+        assert!(update.begin_upgrade());
+        assert!(update.upgrade_error.is_none());
+        update.finish_upgrade(Ok(()));
+        assert!(!update.upgrading);
+        assert!(update.upgrade_error.is_none());
+    }
 
     #[test]
     fn shared_popover_assets_are_embedded_without_template_tokens() {

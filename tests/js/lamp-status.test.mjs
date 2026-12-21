@@ -1600,6 +1600,31 @@ test('firmware section states: facts per line, a button only for a board on USB'
   assert.equal(commands('update_firmware').length, 2);
 });
 
+test('a failed Homebrew install shows the log and lets the user retry the same release', () => {
+  const { context, element, click, commands } = popoverPage();
+  const refresh = update => context.window.__setState({
+    aggregate: 'none', sessions: [], settings: {}, lamp: lamp(),
+    app: { version: '1.5.2', update: { latest: '1.6.0', available: true, homebrew: true, ...update } },
+  });
+  refresh({ upgrading: true });
+  click('settingsbtn');
+  assert.equal(element('upgradeapp').disabled, true);
+
+  const error = 'Update failed (exit status: 1). See ~/.broglow/update.log.';
+  refresh({ upgrading: false, upgrade_error: error });
+  assert.equal(element('updatehint').textContent, error);
+  assert.equal(element('releasenotes').hidden, false);
+  assert.equal(element('upgradeapp').hidden, false);
+  assert.equal(element('upgradeapp').disabled, false);
+  assert.equal(element('upgradeapp').textContent, 'Retry update');
+  click('upgradeapp');
+  assert.deepEqual(commands('upgrade_app'), [{ cmd: 'upgrade_app' }]);
+  refresh({ upgrading: true });
+  assert.equal(element('appversion').textContent, 'Updating to 1.6.0…');
+  assert.equal(element('upgradeapp').disabled, true);
+  assert.doesNotMatch(element('updatehint').textContent, /failed/);
+});
+
 test('Settings shows the app version and a quiet update check with Homebrew only where it applies', () => {
   const { context, element, click, commands, listeners } = popoverPage();
   const refresh = (app, settings = {}) => context.window.__setState({ aggregate: 'none', sessions: [], settings, lamp: lamp(), app });

@@ -626,15 +626,24 @@ pub(crate) fn mac_bundle_executable() -> anyhow::Result<PathBuf> {
 
 #[cfg(target_os = "macos")]
 fn check_managed_bundle(bundle: &std::path::Path) -> anyhow::Result<()> {
-    if bundle.exists() {
-        let info = std::fs::read_to_string(bundle.join(INFO_PLIST))?;
-        anyhow::ensure!(
-            info.contains("<key>BroGlowManaged</key><true/>")
-                && info.contains(&format!("<string>{LAUNCH_AGENT_LABEL}</string>")),
-            "{} is not a BroGlow-managed bundle; leaving it alone",
-            bundle.display()
-        );
+    if !bundle.try_exists()? {
+        return Ok(());
     }
+    // macOS may rewrite the plist with different whitespace or in binary form.
+    let path = bundle.join(INFO_PLIST);
+    let output = std::process::Command::new("/usr/bin/plutil")
+        .args(["-convert", "json", "-o", "-", "--"])
+        .arg(&path)
+        .output()
+        .context("Running plutil to check BroGlow.app")?;
+    anyhow::ensure!(output.status.success(), "Cannot read {}", path.display());
+    let info: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .with_context(|| format!("Cannot parse {}", path.display()))?;
+    anyhow::ensure!(
+        info["BroGlowManaged"] == true && info["CFBundleIdentifier"] == LAUNCH_AGENT_LABEL,
+        "{} is not a BroGlow-managed bundle; leaving it alone",
+        bundle.display()
+    );
     Ok(())
 }
 
@@ -1112,6 +1121,45 @@ mod mac_install_tests {
         stop_lock_holders(&lock).unwrap();
         assert!(!tray.wait().unwrap().success());
         assert!(lock_holders(&lock).unwrap().is_empty());
+    }
+
+    #[test]
+    fn managed_bundle_accepts_reformatted_xml_and_binary_plists() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = dir.path().join("BroGlow.app");
+        let info = bundle.join(INFO_PLIST);
+        std::fs::create_dir_all(info.parent().unwrap()).unwrap();
+        let xml = MAC_INFO_PLIST.replace("</key><true/>", "</key>\n\t<true/>");
+        std::fs::write(&info, xml).unwrap();
+        check_managed_bundle(&bundle).unwrap();
+
+        assert!(std::process::Command::new("/usr/bin/plutil")
+            .args(["-convert", "binary1", "--"])
+            .arg(&info)
+            .status()
+            .unwrap()
+            .success());
+        check_managed_bundle(&bundle).unwrap();
+    }
+
+    #[test]
+    fn managed_bundle_requires_the_boolean_marker_and_the_actual_bundle_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = dir.path().join("BroGlow.app");
+        check_managed_bundle(&bundle).unwrap(); // First install.
+        let info = bundle.join(INFO_PLIST);
+        std::fs::create_dir_all(info.parent().unwrap()).unwrap();
+        for xml in [
+            MAC_INFO_PLIST.replace("BroGlowManaged", "OtherMarker"),
+            MAC_INFO_PLIST.replace("<true/>", "<false/>"),
+            MAC_INFO_PLIST.replace("<true/>", "<string>true</string>"),
+            MAC_INFO_PLIST.replace("CFBundleIdentifier", "UnrelatedKey"),
+            MAC_INFO_PLIST.replace(LAUNCH_AGENT_LABEL, "com.example.other"),
+            "not a plist".into(),
+        ] {
+            std::fs::write(&info, &xml).unwrap();
+            assert!(check_managed_bundle(&bundle).is_err(), "{xml}");
+        }
     }
 
     #[test]

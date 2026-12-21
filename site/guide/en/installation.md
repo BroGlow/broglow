@@ -38,8 +38,13 @@ limit trust to BroGlow.
 To update later, open Settings in the menu-bar app: it shows your version and, after
 a quiet check (once at startup, or on **Check for updates**), whether a newer release
 exists. **Update via Homebrew** runs `brew update && brew upgrade broglow && broglow install`
-and restarts the app; the same commands work from a terminal. The startup check is
-one request to GitHub with nothing about you in it; a Settings switch turns it off.
+and restarts the app. You can also run those commands in a terminal. If the upgrade
+fails, Settings shows the error and offers **Retry update**. Homebrew and installer
+output goes to `~/.broglow/update.log` (or `$BROGLOW_HOME/update.log`). Each retry
+replaces that log.
+
+The startup check makes one request to GitHub without sending personal information.
+You can turn it off in Settings.
 
 **Specific releases.** Homebrew keeps versioned formulas off your default
 `PATH`. To use one, run its executable directly. The following example sets

@@ -131,6 +131,7 @@ body.win .optrow:hover { background: rgba(255,255,255,.06); }
 /* Read-only rows (the version line) must not light up like controls. */
 .optrow.static:hover { background: none; }
 .setdesc { white-space: normal; line-height: 1.35; }
+#updatehint { overflow-wrap: anywhere; }
 #usblampsettings .sname { white-space: normal; }
 .optrow input { margin-top: 2px; accent-color: #3577f6; }
 body.win .optrow input { accent-color: #4cc2ff; }

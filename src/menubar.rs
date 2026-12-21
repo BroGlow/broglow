@@ -722,6 +722,8 @@ enum UserEvent {
     /// The update check finished: the latest release, or why it failed.
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     UpdateChecked(Result<crate::update::Latest, String>),
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    UpgradeFinished(Result<(), String>),
     /// The usage refresher produced a new snapshot (design 1a/1c readout).
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     UsageChanged,
@@ -779,7 +781,7 @@ fn start_firmware_update(
 /// Ask GitHub for the latest release on a thread; Settings shows the answer.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn start_update_check(popover: &mut Popover, proxy: &tao::event_loop::EventLoopProxy<UserEvent>) {
-    if popover.update.checking {
+    if popover.update.checking || popover.update.upgrading {
         return;
     }
     popover.update.checking = true;
@@ -788,6 +790,19 @@ fn start_update_check(popover: &mut Popover, proxy: &tao::event_loop::EventLoopP
     thread::spawn(move || {
         let result = crate::update::check().map_err(|error| format!("{error:#}"));
         let _ = proxy.send_event(UserEvent::UpdateChecked(result));
+    });
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn start_app_upgrade(popover: &mut Popover, proxy: &tao::event_loop::EventLoopProxy<UserEvent>) {
+    if !popover.update.begin_upgrade() {
+        return;
+    }
+    popover.push_state();
+    let proxy = proxy.clone();
+    thread::spawn(move || {
+        let result = crate::update::upgrade_with_homebrew().map_err(|error| format!("{error:#}"));
+        let _ = proxy.send_event(UserEvent::UpgradeFinished(result));
     });
 }
 
@@ -1182,6 +1197,11 @@ pub fn run(_show_on_launch: bool) -> anyhow::Result<()> {
                 popover.update_checked(result);
             }
             #[cfg(any(target_os = "macos", target_os = "windows"))]
+            Event::UserEvent(UserEvent::UpgradeFinished(result)) => {
+                popover.update.finish_upgrade(result);
+                popover.push_state();
+            }
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             Event::UserEvent(UserEvent::UsbLampProbed(port, info)) => {
                 usb_probe_in_flight = false;
                 popover.set_usb_lamp(Some(crate::popover::UsbLamp {
@@ -1328,17 +1348,7 @@ pub fn run(_show_on_launch: bool) -> anyhow::Result<()> {
                     popover.config_action_result(error);
                 }
                 PopoverMsg::CheckUpdates => start_update_check(&mut popover, &setup_proxy),
-                PopoverMsg::UpgradeApp => {
-                    let error = match crate::update::homebrew() {
-                        Some(brew) => crate::update::upgrade_with_homebrew(&brew)
-                            .map(|_| popover.update.upgrading = true)
-                            .err()
-                            .map(|error| format!("Could not start the Homebrew upgrade: {error:#}")),
-                        None => Some("This BroGlow was not installed with Homebrew; download the release instead.".into()),
-                    };
-                    popover.push_state();
-                    popover.config_action_result(error);
-                }
+                PopoverMsg::UpgradeApp => start_app_upgrade(&mut popover, &setup_proxy),
                 PopoverMsg::OpenReleaseNotes => {
                     let url = popover
                         .update

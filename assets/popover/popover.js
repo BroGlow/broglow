@@ -361,7 +361,8 @@ function renderUpdate(app) {
   else if (update.error) hint = 'Could not reach GitHub; try again later.';
   else if (available) {
     title = `Update available: BroGlow ${update.latest}`;
-    hint = `You have ${app.version}.` + (update.homebrew ? '' : ' Download it from the release page.');
+    hint = update.upgrade_error || `You have ${app.version}.`;
+    if (!update.homebrew && !update.upgrade_error) hint += ' Download it from the release page.';
   } else if (update.latest) hint = 'You have the latest version.';
   else hint = 'Not checked yet.';
   document.getElementById('appversion').textContent = title;
@@ -379,7 +380,8 @@ function renderUpdate(app) {
   upgrade.dataset.cmd = 'upgrade_app';
   upgrade.hidden = !(available && update.homebrew);
   upgrade.disabled = update.upgrading === true;
-  upgrade.textContent = update.upgrading ? 'Updating…' : 'Update via Homebrew';
+  upgrade.textContent = update.upgrading ? 'Updating…'
+    : update.upgrade_error ? 'Retry update' : 'Update via Homebrew';
 }
 
 // The firmware section exists only when this app carries release images.

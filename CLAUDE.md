@@ -201,8 +201,9 @@ device that gives no BroGlow INFO reply) runs `flash::update` on a tray thread
   `<prefix>/opt/broglow` exists and spawns `brew update && brew upgrade broglow &&
   broglow install` detached (the `install` restarts this tray; the explicit `update`
   is required because `upgrade` refreshes taps at most once a day), logging to
-  `~/.broglow/update.log`. Failures are shown as "could not reach GitHub"
-  and retried on the next start or click. Nothing about the user is sent.
+  `~/.broglow/update.log`. A worker waits for the process to exit. If installation
+  fails, Settings keeps the release available and shows the error and **Retry update**.
+  Only release-check failures show "Could not reach GitHub". Nothing about the user is sent.
 - **notification.rs** — desktop notifications (macOS `osascript`; else `notify-rust`).
 - **spawn.rs** — Windows-only detached/windowless child-process flags (no-op elsewhere).
 - **terminal.rs** — click-to-focus: `capture` records which terminal window/app hosts a
