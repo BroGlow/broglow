@@ -104,14 +104,32 @@ function addLampBusy() { return lampSetupPending || state.lamp?.setup_busy === t
 function firmwareBusy() { return firmwarePending || state.lamp?.firmware?.busy === true; }
 // Both own the USB cable; every lamp control waits for either.
 function lampSetupBusy() { return addLampBusy() || firmwareBusy(); }
-// A probed USB lamp must run BroGlow firmware of another version; while our own
-// USB mirroring holds the cable there is no probe, and the write pauses it.
+// Match flash.rs: older releases used X.Y.Z, then YYYY.MM.DD[.revision].
+function firmwareOrder(current, bundled) {
+  const parts = version => {
+    if (typeof version !== 'string' || !/^\d+\.\d+\.\d+(?:\.\d+)?$/.test(version)) return null;
+    const numbers = version.split('.').map(Number);
+    return numbers.every(n => n <= 0xffffffff) ? numbers : null;
+  };
+  const target = parts(bundled);
+  if (!target) return 'unknown';
+  if (current === null) return 'older'; // Identified pre-version BroGlow firmware.
+  const installed = parts(current);
+  if (!installed) return 'unknown';
+  for (let i = 0; i < 4; i++) {
+    const delta = (installed[i] ?? 0) - (target[i] ?? 0);
+    if (delta) return delta < 0 ? 'older' : 'newer';
+  }
+  return 'same';
+}
+
 function usbUpdateAllowed(lamp) {
+  if (lamp.usb_present !== true) return false;
   const usb = lamp.usb_lamp;
-  // A board with no BroGlow reply (blank, from the factory) is written only by its own
-  // explicit Flash new board button.
-  if (usb) return usb.broglow !== true || usb.version !== lamp.firmware?.available;
-  return lamp.usb_present === true && lamp.transport === 'usb' && lamp.enabled === true;
+  // USB mirroring holds the cable. The writer pauses it and checks INFO first.
+  if (!usb) return lamp.transport === 'usb' && lamp.enabled === true;
+  if (usb.broglow === false) return true;
+  return usb.broglow === true && firmwareOrder(usb.version, lamp.firmware?.available) === 'older';
 }
 function canUpdateFirmware() {
   const lamp = state.lamp || {};
@@ -393,7 +411,7 @@ function renderFirmware(l, devices) {
   section.hidden = !firmware.available;
   document.getElementById('lampfirmwarelabel').hidden = section.hidden;
   if (!firmware.available) return;
-  const latest = firmware.available;
+  const bundled = firmware.available;
   const busy = firmwareBusy();
   if ((firmware.progress || 0) > firmwareProgress) firmwareProgress = firmware.progress;
   const nameOf = (id, fallback) => {
@@ -403,44 +421,53 @@ function renderFirmware(l, devices) {
   const usb = l.usb_lamp;
   const usbName = usb?.id ? nameOf(usb.id, 'The lamp') : 'The lamp';
   const cableHeld = !usb && l.usb_present === true && l.transport === 'usb' && l.enabled === true;
-  const newBoard = !busy && usb && usb.broglow !== true;
-  const upToDate = !busy && usb?.broglow === true && usb.version === latest;
+  const newBoard = !busy && usb?.broglow === false;
+  const newer = `, newer than ${bundled} included with this app`;
   let hint, note = '', action = null;
   if (busy) {
-    hint = `Writing firmware ${latest}… ${firmwareProgress}%`;
+    hint = `Writing firmware ${bundled}… ${firmwareProgress}%`;
     action = 'Updating…';
   } else if (newBoard) {
     hint = 'No BroGlow reply from the USB device.';
-    note = `Flash new board writes firmware ${latest} to a blank ESP32-C3.`;
+    note = `Use only for a new ESP32-C3. Flashing ${bundled} overwrites existing firmware.`;
     action = 'Flash new board';
-  } else if (upToDate) {
-    hint = `${usbName} on USB runs firmware ${latest}, the latest.`;
+  } else if (usb && usb.broglow !== true) {
+    hint = 'Couldn’t read the USB device.';
+    note = 'Close any serial monitors and reconnect the USB cable.';
   } else if (usb) {
-    hint = `${usbName} on USB runs firmware ${usb.version || 'without a version'}.`;
-    action = `Update to ${latest}`;
+    const order = firmwareOrder(usb.version, bundled);
+    const suffix = order === 'same' ? ', the version included with this app' : order === 'newer' ? newer : '';
+    hint = `${usbName} on USB runs firmware ${usb.version || 'without a version'}${suffix}.`;
+    if (order === 'older') action = `Update to ${bundled}`;
+    if (order === 'unknown') note = `Can’t compare this version with ${bundled}.`;
   } else if (cableHeld) {
-    hint = `Firmware ${latest} is ready for the lamp on USB.`;
-    action = `Update to ${latest}`;
+    hint = `Check the lamp on USB and install ${bundled} if it’s newer.`;
+    action = 'Check and update';
   } else if (l.usb_present) {
     hint = 'Checking the lamp on USB…';
   } else {
     const known = devices.filter(device => device.firmware);
-    const outdated = known.filter(device => device.firmware !== latest);
-    if (outdated.length) {
+    const outdated = known.filter(device => firmwareOrder(device.firmware, bundled) === 'older');
+    const differing = known.filter(device => firmwareOrder(device.firmware, bundled) !== 'same');
+    if (differing.length) {
       // One sentence per version: "Lamp “A” and Lamp “B” run firmware 1.1.0."
       const byVersion = new Map();
-      outdated.forEach((device, i) => {
+      (outdated.length ? outdated : differing).forEach((device, i) => {
         const names = byVersion.get(device.firmware) || [];
         names.push(nameOf(device.id, `Lamp ${i + 1}`));
         byVersion.set(device.firmware, names);
       });
-      hint = [...byVersion].map(([version, names]) =>
-        `${names.length === 1 ? names[0] + ' runs' : names.slice(0, -1).join(', ') + ' and ' + names.at(-1) + ' run'} firmware ${version}.`).join(' ');
-      note = `Connect ${outdated.length === 1 ? 'it' : 'a lamp'} by USB to update to ${latest}.`;
+      hint = [...byVersion].map(([version, names]) => {
+        const subject = names.length === 1 ? names[0] + ' runs' : names.slice(0, -1).join(', ') + ' and ' + names.at(-1) + ' run';
+        return `${subject} firmware ${version}${firmwareOrder(version, bundled) === 'newer' ? newer : ''}.`;
+      }).join(' ');
+      if (outdated.length) note = `Connect ${outdated.length === 1 ? 'it' : 'one of these lamps'} by USB to update to ${bundled}.`;
     } else if (known.length) {
-      hint = `${known.length === 1 && devices.length === 1 ? 'The lamp runs' : 'Connected lamps run'} firmware ${latest}, the latest.`;
+      hint = known.length === 1 && devices.length === 1
+        ? `The lamp runs firmware ${bundled}, the version included with this app.`
+        : `All reported versions match the bundled firmware ${bundled}.`;
     } else {
-      hint = `Firmware ${latest} is available.`;
+      hint = `Firmware ${bundled} is available.`;
       note = 'Connect a lamp by USB to check or update it.';
     }
   }
@@ -448,13 +475,15 @@ function renderFirmware(l, devices) {
   const noteEl = document.getElementById('lampfirmwarenote');
   noteEl.textContent = note;
   noteEl.hidden = !note;
-  const button = document.getElementById('lampflash');
-  button.dataset.cmd = 'update_firmware';
-  button.dataset.force = String(!!newBoard);
-  button.hidden = action === null;
-  button.disabled = busy || !canUpdateFirmware();
-  button.setAttribute('aria-disabled', String(button.disabled));
-  button.textContent = action || '';
+  // Never repurpose an Update button under a pointer or keyboard press.
+  for (const id of ['lampflash', 'lampflashnew']) {
+    const button = document.getElementById(id);
+    button.dataset.cmd = 'update_firmware';
+    button.hidden = action === null || (id === 'lampflashnew') !== newBoard;
+    button.disabled = button.hidden || !canUpdateFirmware();
+    button.setAttribute('aria-disabled', String(button.disabled));
+    if (!button.hidden) button.textContent = action;
+  }
   const result = document.getElementById('lampfirmwareresult');
   result.textContent = busy ? '' : firmwareError || firmwareMessage;
   result.className = firmwareError && !busy ? 'error' : '';
@@ -546,7 +575,8 @@ function render() {
         `<div class="grplabel" id="lampfirmwarelabel" hidden>Firmware</div>` +
         `<div class="lampsetup" id="lampfirmware" hidden>` +
         `<p id="lampfirmwarehint"></p><p id="lampfirmwarenote"></p>` +
-        `<button class="pbtn" type="button" id="lampflash" aria-describedby="lampfirmwarehint">Update firmware</button>` +
+        `<button class="pbtn" type="button" id="lampflash" aria-describedby="lampfirmwarehint lampfirmwarenote">Update firmware</button>` +
+        `<button class="pbtn" type="button" id="lampflashnew" hidden disabled aria-describedby="lampfirmwarehint lampfirmwarenote">Flash new board</button>` +
         `<p id="lampfirmwareresult" role="status" hidden></p></div>` +
         `<p class="lampdetail" id="lampdetail" hidden></p>`;
     }
@@ -867,14 +897,15 @@ document.addEventListener('click', ev => {
   const msg = { cmd: btn.dataset.cmd };
   if (btn.dataset.id !== undefined) msg.id = btn.dataset.id;
   if (btn.dataset.enabled !== undefined) msg.enabled = btn.dataset.enabled === 'true';
-  if (btn.dataset.force === 'true') msg.force = true;
   if (msg.cmd === 'clear_session' || msg.cmd === 'clear_paused') {
     configActionError = '';
     document.getElementById('sessionerror').hidden = true;
   }
   if (lampSetupBusy() && ['add_lamp', 'forget_lamp', 'rename_lamp', 'identify_lamp', 'set_led', 'update_firmware'].includes(msg.cmd)) return;
   if (msg.cmd === 'update_firmware') {
-    if (!canUpdateFirmware()) return;
+    const newBoard = btn.id === 'lampflashnew';
+    if (!canUpdateFirmware() || newBoard !== (state.lamp.usb_lamp?.broglow === false)) return;
+    if (newBoard) msg.force = true;
     firmwarePending = true;
     firmwareError = firmwareMessage = '';
     firmwareProgress = 0;

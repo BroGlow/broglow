@@ -28,7 +28,7 @@ circuitry that pulls this strapping pin low during reset.
 | `connected`: first valid status write (`N`, `R`, `Y` or `G`) of each BLE connection; skipped during startup breathing, after a status disconnect or when interrupting a watchdog fade | All three on once for 250 ms | On for the same 250 ms at 32/255 brightness |
 | `status`: fresh `R`, `Y` or `G` | Corresponding LED steadily on | Repeating groups: green = one, yellow = two, red = three 100 ms pulses, spaced 250 ms apart; one group every three seconds at 32/255 |
 | `status`: fresh `N` | Off | Off |
-| `fading`: confirmed BLE disconnect while showing a status, or missing valid BLE updates for five seconds | Disconnect: fade immediately from the displayed color and brightness to black over three seconds. Connected watchdog: hold for five seconds, fade for five seconds, fully off at ten seconds. Serial expiry fades over 700 ms | Fades with the color if already lit; starts no new pulses |
+| `fading`: confirmed BLE disconnect while showing a status, or missing valid BLE updates for five seconds | On disconnect, the displayed color fades for up to three seconds, ending no later than ten seconds after the last valid BLE status. While connected, the color holds for five seconds and fades for five seconds. Serial expiry fades over 700 ms | Fades with the color if already lit; starts no new pulses |
 | `pairing`: window open, no fresh status | Red → yellow → green, 250 ms per step | One 100 ms pulse per step at 32/255 |
 | `unpaired`: no board bonds, window closed, no fresh status | All three one second on, one second off | Same cadence at 32/255 |
 | `waiting`: board has bonds, BLE disconnected, window closed, no fresh status | Off | Off |
@@ -61,7 +61,9 @@ The firmware picks the first matching mode in this order:
    finished. Queued pre-disconnect colors are discarded; an acknowledged `N` can
    still turn the lamp off. Fading never changes the brightness setting.
    A fade starts from the current output capped at the configured brightness,
-   including a brightness reduction received at fade entry.
+   including a brightness reduction received at fade entry. Lowering brightness
+   dims the fading color immediately. Raising it takes effect on the next fresh
+   status, so reconnecting cannot brighten an old color.
    Off status, preview and connection flash do not start a fade. Timing follows the
    original disconnect or expiry, so a delayed loop cannot replay a completed fade.
 5. Fresh status, including serial commands and `N`.
@@ -126,8 +128,7 @@ The line reports stored session `state`, commanded `red/yellow/green` on/off fla
 accepted status; board uptime before the first one), and valid-state
 `accepted` count. It also reports `mode`, `red_pwm`, `yellow_pwm`, `green_pwm`,
 `builtin_pwm`, `builtin_pin`, and `brightness` (current percentage; volatile, resets
-to 100 on reboot). The last four fields, `gatt_change_manual`, `gatt_change_requests`,
-`gatt_change_request` and `gatt_change_result`, belong to the
+to 100 on reboot). The `gatt_*` fields describe the
 [GATT cache check](#gatt-cache-after-a-firmware-upgrade).
 During `mode=preview` or `mode=identify`, the duties use the temporary requested percentage; the
 `brightness` field and stored session `state` continue to describe the underlying settings.
@@ -148,14 +149,16 @@ sends `INFO` before `PAIR`. Example reply (identity varies by board):
 
 ```text
 broglow_pair identity=001122334455 service=7d2ea28a-f7bd-485a-bd9d-92ad6ecfe93e
-version=2026.10.27
+version=2026.12.23
 ```
 
 The `version` line is the firmware's own version from
 `firmware/esp32-c3-supermini/VERSION`: the date of its last change, independent of
-the app's version; the same line is printed at boot. It changes only when the
-firmware sources change, so the app offers an update only for lamps that run
-different firmware.
+the app's version. The same line is printed at boot. BroGlow compares each
+number in `YYYY.MM.DD` and the optional same-day revision (`.1`, `.2`, …).
+It offers the bundled firmware only for older lamps, including early BroGlow
+boards that return a valid identity without a version. See
+[USB firmware updates](hardware.md#flash-prebuilt-c3-firmware).
 
 These setup commands also work while BLE owns the LEDs. The advertised identity
 is the six base-MAC bytes, not the possibly changing over-the-air private Bluetooth address.
@@ -171,6 +174,7 @@ is the six base-MAC bytes, not the possibly changing over-the-air private Blueto
 | Writable brightness characteristic | `7d2ea28c-f7bd-485a-bd9d-92ad6ecfe93e` |
 | Writable name characteristic | `7d2ea28d-f7bd-485a-bd9d-92ad6ecfe93e` |
 | Readable version characteristic | `7d2ea28e-f7bd-485a-bd9d-92ad6ecfe93e`: the UTF-8 firmware version (same value as the serial `version` line), readable without encryption |
+| Encrypted schema confirmation | `7d2ea28f-f7bd-485a-bd9d-92ad6ecfe93e` (optional read and write with response) |
 | GATT operation | Write with response |
 | Status payload | Exactly one ASCII byte: `R`, `Y`, `G`, or `N`; no newline |
 | Brightness payload | Exactly one binary byte, percentage 0..100; not ASCII digits. Board default 100; volatile until reset. |
@@ -179,7 +183,7 @@ is the six base-MAC bytes, not the possibly changing over-the-air private Blueto
 | Name payload | 1..21 UTF-8 bytes of the label, without the `BroGlow ` prefix or control characters; a single `0x00` restores the factory name. The full Bluetooth name fits the 29-byte scan-response name field. |
 | Host heartbeat | Two seconds |
 | Board stale timeout | Ten seconds since the last valid status; BLE holds the color for five seconds and fades for the next five, reaching black and logical state `N` at ten seconds. Serial expiry fades over 700 ms after ten seconds. Then [indications](#pairing-feedback-and-diagnostics-without-external-leds) follow connection/bond state |
-| Confirmed BLE disconnect | Clears the BLE status to `N` immediately and fades the displayed status color and brightness to black over three seconds; recovery needs a fresh valid status and skips the connection flash |
+| Confirmed BLE disconnect | Clears the BLE status to `N` immediately. The fade ends after three seconds or at the ten-second status deadline, whichever comes first. Recovery needs a fresh valid status and skips the connection flash |
 | Ownership | Connected BLE client; serial only while BLE is disconnected |
 | Security | LE Secure Connections Just Works bonding; all writable characteristics require encryption. New pairing is admitted only while the pairing window is open. |
 | Pairing window | 60 seconds. Opens at boot when the board has no bonds, on serial `PAIR`, or when BOOT (GPIO9) is held three seconds after normal boot. Holding BOOT ten seconds requests deletion of all bonds and reopens the window. See [Pair without a USB data cable](hardware.md#pair-without-a-usb-data-cable). |
@@ -196,7 +200,9 @@ control characters and oversized labels are ignored. Old-connection requests are
 discarded; an acknowledged request from the current generation survives disconnect.
 Naming never refreshes session status or alters pairing keys or manufacturer identity.
 Storage failures report `name=save_failed` over serial; GAP name failures report
-`name=apply_failed`. A GATT write response alone does not prove persistence or a
+`name=apply_failed`. In the latter case, sending the same name again retries the
+Bluetooth update without rewriting flash. Sending the previous name restores it
+in flash as well. A GATT write response alone does not prove persistence or a
 macOS Settings refresh. Reconnecting may be needed to refresh the Mac's cached name.
 
 The UI throttles slider preview changes to about 80 ms and renews a held pointer every
@@ -221,11 +227,38 @@ connecting peer from `ESP_GATTS_CONNECT_EVT`, using
 `esp_ble_gatts_send_service_change_indication(gatts_if, remote_bda)` API
 (see the [Espressif GATTS API](https://docs.espressif.com/projects/esp-idf/en/v4.4.7/esp32c3/api-reference/bluetooth/esp_gatts.html)
 and the [IDF 4.4.7 indication dispatch and mode setter](https://raw.githubusercontent.com/espressif/esp-idf/v4.4.7/components/bt/host/bluedroid/bta/gatt/bta_gatts_api.c)).
-This is intended to trigger rediscovery while preserving the existing bond.
+The lamp requests the indication on the first connection after every boot,
+including a firmware update or rollback. The Mac still discovers services on
+each connection. If CoreBluetooth invalidates services during discovery, the
+app repeats discovery once. If they change again or during use, it drops the
+old handles and reconnects only that lamp.
 
-To check it: `gatt_change_manual=1` at boot and in `?` confirms the firmware can
-send the indication;
-`gatt_change_requests` counts connections that requested the indication;
-`gatt_change_request=0` means the indication was queued; `gatt_change_result` is the
-stack's send status (`-1` until reported). None of these proves that macOS refreshed
-its cache. Do not erase bonds as a routine upgrade step.
+After reading the firmware version and writing brightness, status and name, the
+app can confirm schema 1. It checks the primary BroGlow service against all five
+UUIDs, their exact properties and the absence of descriptors. The lamp requires
+a verified bond and valid writes to all three control characteristics on this
+connection. An encrypted read returns `[0x3f, 1, nonce]` with eight fresh random
+bytes. The app writes `[0x21, 1, nonce]` with response. The lamp accepts a single
+attempt within three seconds. The app allows 750 ms for the optional exchange.
+Change `GATT_SCHEMA` on both sides when changing the layout or its semantics.
+An older app must never acknowledge an unknown revision.
+
+The lamp uses that confirmation once, to skip Service Changed on the next
+connection with the same unambiguous bond identity. A fresh confirmation renews
+it. The table lives only in RAM. Pairing, a bond reset or uncertain identification
+invalidates cached confirmations. If an app omits the exchange or disconnects
+before confirming, the next connection requests Service Changed again.
+Earlier firmware without this characteristic still supports normal control.
+
+Check the USB `?` response before and after reconnecting with pairing closed.
+
+- `gatt_change_manual=1` means manual mode is available. `gatt_change_requests`
+  counts requests. `gatt_change_request=0` means queued and `gatt_change_result`
+  reports the stack result. Both start at `-1` on each connection. A callback
+  may arrive late and cannot prove that macOS refreshed its cache.
+- `gatt_schema` identifies the layout. After a successful exchange
+  `gatt_schema_acks` increases. On the next eligible reconnect,
+  `gatt_change_skips` increases while `gatt_change_requests` stays unchanged.
+  Check `authenticated=1` and an increasing `accepted` count as well.
+
+Keep existing bonds during normal upgrades.

@@ -718,7 +718,7 @@ enum UserEvent {
     FirmwareFinished(Result<String, String>),
     /// The background INFO probe of the lamp on USB answered (or did not).
     #[cfg(any(target_os = "macos", target_os = "windows"))]
-    UsbLampProbed(String, Option<crate::flash::LampInfo>),
+    UsbLampProbed(String, anyhow::Result<Option<crate::flash::LampInfo>>),
     /// The update check finished: the latest release, or why it failed.
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     UpdateChecked(Result<crate::update::Latest, String>),
@@ -759,6 +759,19 @@ fn start_firmware_update(
     if popover.setup_busy || popover.flash_busy {
         return;
     }
+    let mode = if force {
+        let Some(board) = popover
+            .usb_lamp
+            .as_ref()
+            .filter(|lamp| matches!(lamp.info, Ok(None)))
+        else {
+            popover.firmware_result(Err("USB device changed. Check the board again.".into()));
+            return;
+        };
+        crate::flash::FlashMode::NewBoard(board.port.clone())
+    } else {
+        crate::flash::FlashMode::Update
+    };
     popover.firmware_started();
     let proxy = proxy.clone();
     thread::spawn(move || {
@@ -766,7 +779,7 @@ fn start_firmware_update(
         let result = crate::flash::update(
             None,
             None,
-            force,
+            mode,
             &mut |_, _| Ok(true),
             &mut |done, total| {
                 let _ = progress.send_event(UserEvent::FirmwareProgress(done, total));
@@ -1108,6 +1121,7 @@ pub fn run(_show_on_launch: bool) -> anyhow::Result<()> {
                                 cfg.led_enabled && cfg.led_transport == config::LedTransport::Usb;
                             let fresh = popover.usb_lamp.as_ref().is_some_and(|lamp| {
                                 lamp.port == port
+                                    && lamp.info.is_ok() // Retry a failed read on the next tick.
                                     && lamp.at.elapsed() < std::time::Duration::from_secs(60)
                             });
                             if cable_held {
@@ -1115,10 +1129,17 @@ pub fn run(_show_on_launch: bool) -> anyhow::Result<()> {
                                     popover.set_usb_lamp(None);
                                 }
                             } else if !fresh {
+                                if popover
+                                    .usb_lamp
+                                    .as_ref()
+                                    .is_some_and(|lamp| lamp.port != port)
+                                {
+                                    popover.set_usb_lamp(None);
+                                }
                                 usb_probe_in_flight = true;
                                 let proxy = setup_proxy.clone();
                                 thread::spawn(move || {
-                                    let info = crate::flash::probe(&port).ok();
+                                    let info = crate::flash::probe(&port);
                                     let _ = proxy.send_event(UserEvent::UsbLampProbed(port, info));
                                 });
                             }

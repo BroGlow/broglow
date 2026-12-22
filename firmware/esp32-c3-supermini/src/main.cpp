@@ -3,11 +3,13 @@
 #include <BLESecurity.h>
 #include <BLEServer.h>
 #include <esp_gatts_api.h>
+#include <esp_random.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
 #include <nvs.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstring>
 #include <vector>
@@ -25,6 +27,10 @@ constexpr char STATUS_UUID[] = "7d2ea28b-f7bd-485a-bd9d-92ad6ecfe93e";
 constexpr char BRIGHTNESS_UUID[] = "7d2ea28c-f7bd-485a-bd9d-92ad6ecfe93e";
 constexpr char NAME_UUID[] = "7d2ea28d-f7bd-485a-bd9d-92ad6ecfe93e";
 constexpr char VERSION_UUID[] = "7d2ea28e-f7bd-485a-bd9d-92ad6ecfe93e";
+constexpr char SCHEMA_UUID[] = "7d2ea28f-f7bd-485a-bd9d-92ad6ecfe93e";
+// Bump with any GATT layout/semantics change. Only clients that know this
+// exact layout may answer the challenge (see src/ble.rs).
+constexpr uint8_t GATT_SCHEMA = 1;
 #ifndef BROGLOW_FIRMWARE_VERSION
 #error "version.py defines BROGLOW_FIRMWARE_VERSION from Cargo.toml"
 #endif
@@ -74,7 +80,7 @@ bool bleConnected = false;
 std::atomic<bool> bleLinkConnected{false};
 char appliedStatus = 'N';
 uint32_t fadeStarted = 0, fadeDuration = 0;
-uint8_t fadeDuties[4] = {}, fadeBrightness = 100;
+uint8_t fadeDuties[4] = {}, fadeBrightness = 100, fadeCeiling = 100;
 bool resumeWithoutFlash = false;
 std::atomic<uint32_t> bleDisconnects{0}, bleDisconnectedAt{0};
 uint32_t synchronizedDisconnects = 0;
@@ -82,16 +88,19 @@ uint32_t acceptedStatuses = 0;
 char identity[13];
 char defaultBluetoothName[24];
 std::string savedLampName;
+bool nameApplyPending = false;
 nvs_handle_t nameStorage;
 bool nameStorageReady = false;
 BLEServer* bleServer;
 std::atomic<bool> pairingEnabled{false};
+std::atomic<bool> indicationBondsDirty{true};
 std::atomic<uint32_t> pairingStarted{0};
 std::atomic<bool> authenticated{false};
 std::atomic<int> authenticationResult{-1};
 std::atomic<uint32_t> bleGeneration{0};
 std::atomic<bool> serviceChangeManual{false};
 std::atomic<uint32_t> serviceChangeRequests{0};
+std::atomic<uint32_t> schemaAcks{0}, serviceChangeSkips{0}, bondEpoch{0};
 std::atomic<int> serviceChangeRequestResult{-1}, serviceChangeResult{-1};
 uint32_t confirmedGeneration = 0;
 bool connectionPulse = false;
@@ -124,13 +133,29 @@ bool pairingOpen() {
          static_cast<uint32_t>(millis() - pairingStarted.load()) < PAIRING_MS;
 }
 
+// Only the idle LEDs may use this cache. Security and diagnostics query the
+// stack directly. Refresh periodically in case a bond event preceded storage.
+bool unpairedForIndication(uint32_t now) {
+  static uint32_t checkedAt = 0;
+  static bool unpaired = false;
+  if (indicationBondsDirty.load() || now - checkedAt >= 1000) {
+    indicationBondsDirty.store(false);
+    unpaired = esp_ble_get_bond_device_num() == 0;
+    checkedAt = now;
+  }
+  return unpaired;
+}
+
 void openPairing() {
+  ++bondEpoch;
   pairingStarted.store(millis());
   pairingEnabled.store(true);
   Serial.print("pairing=open duration_ms=60000\n");
 }
 
 void resetBonds() {
+  ++bondEpoch;
+  indicationBondsDirty.store(true);
   if (bleConnected) bleServer->disconnect(bleServer->getConnId());
   int count = esp_ble_get_bond_device_num();
   if (count < 0) {
@@ -175,6 +200,169 @@ void checkButton() {
   }
 }
 
+// The Arduino GAP/GATTS callbacks run serially on Bluedroid's BTC task.
+// The main loop only invalidates via bondEpoch and reads atomic diagnostics.
+namespace schema {
+using Address = std::array<uint8_t, 6>;
+struct Peer {
+  Address identity{};
+  uint8_t type = 0;
+  bool operator==(const Peer& other) const {
+    return identity == other.identity && type == other.type;
+  }
+};
+
+// CONNECT can carry a stack pseudo-address after RPA resolution. Accept only
+// an unambiguous mapping to a stored peer identity. Never persist key material.
+bool resolve(const Address& remote, const uint8_t* authenticatedAddress,
+             Peer& peer) {
+  int count = esp_ble_get_bond_device_num();
+  if (count <= 0 || count > CONFIG_BT_SMP_MAX_BONDS) return false;
+  std::vector<esp_ble_bond_dev_t> bonds(count);
+  if (esp_ble_get_bond_device_list(&count, bonds.data()) != ESP_OK ||
+      count != static_cast<int>(bonds.size()))
+    return false;
+  bool found = false;
+  for (const auto& bond : bonds) {
+    const auto& pid = bond.bond_key.pid_key;
+    const bool hasId = bond.bond_key.key_mask & ESP_BLE_ID_KEY_MASK;
+    const auto matches = [&](const uint8_t* address) {
+      return !std::memcmp(bond.bd_addr, address, 6) ||
+             (hasId && !std::memcmp(pid.static_addr, address, 6));
+    };
+    const bool remoteMatch = matches(remote.data());
+    const bool authMatch =
+        authenticatedAddress && matches(authenticatedAddress);
+    if (!remoteMatch && !authMatch) continue;
+    if (found || !hasId || !remoteMatch || (authenticatedAddress && !authMatch))
+      return false;
+    std::copy_n(pid.static_addr, 6, peer.identity.begin());
+    peer.type = pid.addr_type;
+    const bool randomStatic =
+        peer.type == BLE_ADDR_TYPE_RANDOM && (peer.identity[0] & 0xc0) == 0xc0;
+    if (peer.identity == Address{} ||
+        (peer.type != BLE_ADDR_TYPE_PUBLIC && !randomStatic))
+      return false;
+    found = true;
+  }
+  // Two aliases for the same identity in separate records are ambiguous too.
+  return found &&
+         std::count_if(
+             bonds.begin(), bonds.end(), [&](const esp_ble_bond_dev_t& bond) {
+               const auto& pid = bond.bond_key.pid_key;
+               return (bond.bond_key.key_mask & ESP_BLE_ID_KEY_MASK) &&
+                      pid.addr_type == peer.type &&
+                      !std::memcmp(pid.static_addr, peer.identity.data(), 6);
+             }) == 1;
+}
+
+// Each confirmation covers exactly one reconnect. The schema is constant
+// for the life of this image. Reboot (including a downgrade) starts empty.
+std::vector<Peer> confirmed;
+uint32_t epoch = 0;
+struct Link {
+  Address remote{};
+  Peer peer{};
+  uint16_t id = 0;
+  uint32_t generation = 0, issued = 0;
+  bool known = false, verified = false, pending = false;
+  bool sawBrightness = false, sawStatus = false, sawName = false;
+  std::array<uint8_t, 10> challenge{};
+} link;
+
+bool current() {
+  return bleLinkConnected.load() && link.generation == bleGeneration.load() &&
+         epoch == bondEpoch.load();
+}
+
+bool verifiedLink(uint16_t id, const uint8_t* address) {
+  return current() && link.verified && id == link.id &&
+         (!std::memcmp(link.remote.data(), address, 6) ||
+          !std::memcmp(link.peer.identity.data(), address, 6));
+}
+
+bool connect(const uint8_t* address, uint16_t id) {
+  link = {};
+  link.id = id;
+  link.generation = bleGeneration.load();
+  std::copy_n(address, 6, link.remote.begin());
+  const auto nextEpoch = bondEpoch.load();
+  if (epoch != nextEpoch) confirmed.clear();
+  epoch = nextEpoch;
+  link.known = resolve(link.remote, nullptr, link.peer);
+  if (!link.known) {
+    // An interrupted unknown connection may belong to any previous peer.
+    confirmed.clear();
+    return false;
+  }
+  const auto hit = std::find(confirmed.begin(), confirmed.end(), link.peer);
+  if (hit == confirmed.end()) return false;
+  confirmed.erase(hit);
+  return current() && !pairingOpen();
+}
+
+void authenticate(const esp_ble_auth_cmpl_t& result) {
+  link.pending = link.verified = false;
+  Peer actual;
+  if (!result.success || !current() ||
+      !resolve(link.remote, result.bd_addr, actual) ||
+      (link.known && !(link.peer == actual))) {
+    confirmed.clear();
+    return;
+  }
+  link.peer = actual;
+  link.verified = true;
+}
+
+class Callbacks : public BLECharacteristicCallbacks {
+  void onRead(BLECharacteristic* target, esp_ble_gatts_cb_param_t* p) override {
+    target->setValue(std::string());
+    link.pending = false;
+    // Arduino replies before validating write payloads. Require the three
+    // normal writes to have reached their handlers on this link as well.
+    if (!verifiedLink(p->read.conn_id, p->read.bda) || !link.sawBrightness ||
+        !link.sawStatus || !link.sawName)
+      return;
+    link.challenge = {'?', GATT_SCHEMA};
+    esp_fill_random(link.challenge.data() + 2, link.challenge.size() - 2);
+    link.issued = millis();
+    link.pending = true;
+    target->setValue(
+        std::string(reinterpret_cast<const char*>(link.challenge.data()),
+                    link.challenge.size()));
+  }
+} callbacks;
+
+uint16_t handle = 0;
+void write(const esp_ble_gatts_cb_param_t& event) {
+  // Inspect the actual write event. Arduino also calls onWrite for prepared
+  // commits, which can retain an earlier characteristic value.
+  const auto& w = event.write;
+  if (!link.pending || !verifiedLink(w.conn_id, w.bda)) return;
+  link.pending = false;
+  if (w.is_prep || !w.need_rsp || w.offset || w.len != link.challenge.size() ||
+      millis() - link.issued >= 3000 || w.value[0] != '!' ||
+      std::memcmp(w.value + 1, link.challenge.data() + 1, w.len - 1))
+    return;
+  if (std::find(confirmed.begin(), confirmed.end(), link.peer) ==
+          confirmed.end() &&
+      confirmed.size() < CONFIG_BT_SMP_MAX_BONDS) {
+    confirmed.push_back(link.peer);
+    ++schemaAcks;
+  }
+}
+
+void gapEvents(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t*) {
+  // A new pairing can reuse the same identity. Forget the old bond lifetime.
+  if (event == ESP_GAP_BLE_KEY_EVT ||
+      event == ESP_GAP_BLE_REMOVE_BOND_DEV_COMPLETE_EVT) {
+    indicationBondsDirty.store(true);
+    confirmed.clear();
+    link.verified = link.pending = false;
+  }
+}
+}  // namespace schema
+
 class SecurityCallbacks : public BLESecurityCallbacks {
   uint32_t onPassKeyRequest() override { return 0; }
   void onPassKeyNotify(uint32_t) override {}
@@ -183,6 +371,8 @@ class SecurityCallbacks : public BLESecurityCallbacks {
   }  // No display/keypad: Just Works.
   bool onSecurityRequest() override { return pairingOpen(); }
   void onAuthenticationComplete(esp_ble_auth_cmpl_t result) override {
+    indicationBondsDirty.store(true);
+    schema::authenticate(result);
     authenticated.store(result.success);
     authenticationResult.store(result.success ? 0 : 0x100 | result.fail_reason);
   }
@@ -274,14 +464,26 @@ void gattEvents(esp_gatts_cb_event_t event, esp_gatt_if_t interface,
                 esp_ble_gatts_cb_param_t* parameters) {
   if (event == ESP_GATTS_CONNECT_EVT && serviceChangeManual.load()) {
     serviceChangeResult.store(-1);
+    serviceChangeRequestResult.store(-1);
+    if (schema::connect(parameters->connect.remote_bda,
+                        parameters->connect.conn_id)) {
+      ++serviceChangeSkips;
+      return;
+    }
     ++serviceChangeRequests;
     // ESP_OK means queued; SEND_SERVICE_CHANGE_EVT reports the stack result,
     // not the central's confirmation or successful rediscovery.
     serviceChangeRequestResult.store(
         esp_ble_gatts_send_service_change_indication(
             interface, parameters->connect.remote_bda));
+    if (serviceChangeRequestResult.load() != ESP_OK) ++bondEpoch;
+  } else if (event == ESP_GATTS_WRITE_EVT && schema::handle &&
+             parameters->write.handle == schema::handle) {
+    schema::write(*parameters);
   } else if (event == ESP_GATTS_SEND_SERVICE_CHANGE_EVT) {
     serviceChangeResult.store(parameters->service_change.status);
+    // No peer or connection ID in this callback. Failure may only revoke.
+    if (parameters->service_change.status != ESP_GATT_OK) ++bondEpoch;
   }
 }
 
@@ -292,6 +494,7 @@ class StatusCallbacks : public BLECharacteristicCallbacks {
     // it.
     characteristic->setValue(std::string());
     if (value.size() != 1 || !validStatus(value[0])) return;
+    schema::link.sawStatus = true;
     const BleStatus status{value[0], millis(), bleGeneration.load()};
     xQueueOverwrite(bleStatuses, &status);
   }
@@ -306,6 +509,7 @@ class BrightnessCallbacks : public BLECharacteristicCallbacks {
          (value.size() != 2 || (value[1] != 1 && value[1] != 2))) ||
         static_cast<uint8_t>(value[0]) > 100)
       return;
+    if (value.size() == 1) schema::link.sawBrightness = true;
     const BleBrightness setting{static_cast<uint8_t>(value[0]),
                                 bleGeneration.load(), millis(),
                                 value.size() == 2 && value[1] == 2};
@@ -319,6 +523,7 @@ class NameCallbacks : public BLECharacteristicCallbacks {
     characteristic->setValue(std::string());
     const bool reset = value == std::string(1, '\0');
     if (!reset && (value.empty() || !validLampName(value))) return;
+    schema::link.sawName = true;
     BleName setting{};
     if (!reset) std::memcpy(setting.label, value.data(), value.size());
     setting.generation = bleGeneration.load();
@@ -329,23 +534,26 @@ class NameCallbacks : public BLECharacteristicCallbacks {
 void applyPendingName() {
   BleName setting;
   if (xQueueReceive(bleNames, &setting, 0) != pdTRUE ||
-      setting.generation != bleGeneration.load() ||
-      savedLampName == setting.label)
+      setting.generation != bleGeneration.load())
     return;
-  // Only changed names reach NVS; heartbeats and reconnects must not wear
-  // flash.
-  if (!nameStorageReady ||
-      nvs_set_str(nameStorage, "name", setting.label) != ESP_OK ||
-      nvs_commit(nameStorage) != ESP_OK) {
-    Serial.print("name=save_failed\n");
+  // Track what survived the commit even if applying the GAP name fails.
+  if (savedLampName != setting.label) {
+    if (!nameStorageReady ||
+        nvs_set_str(nameStorage, "name", setting.label) != ESP_OK ||
+        nvs_commit(nameStorage) != ESP_OK) {
+      Serial.print("name=save_failed\n");
+      return;
+    }
+    savedLampName = setting.label;
+  } else if (!nameApplyPending) {
     return;
   }
-  const std::string name = bluetoothName(setting.label);
-  if (esp_ble_gap_set_device_name(name.c_str()) != ESP_OK) {
+  const std::string name = bluetoothName(savedLampName);
+  nameApplyPending = esp_ble_gap_set_device_name(name.c_str()) != ESP_OK;
+  if (nameApplyPending) {
     Serial.print("name=apply_failed\n");
     return;
   }
-  savedLampName = setting.label;
   BLEAdvertising* advertising = BLEDevice::getAdvertising();
   if (!bleLinkConnected.load()) advertising->stop();
   BLEAdvertisementData scanResponse;
@@ -360,6 +568,8 @@ void applyPendingBrightness() {
   if (xQueueReceive(bleBrightness, &setting, 0) == pdTRUE &&
       setting.generation == bleGeneration.load()) {
     brightness = setting.percent;
+    // A reconnect sends brightness before status. Never relight a stale color.
+    if (fadeDuration) fadeCeiling = std::min(fadeCeiling, brightness);
   }
   if (xQueueReceive(blePreviews, &setting, 0) == pdTRUE &&
       setting.generation == bleGeneration.load() && bleLinkConnected.load()) {
@@ -392,7 +602,7 @@ void startStatusFade(uint32_t duration, uint32_t started) {
                      ? duration
                      : 0;
   fadeStarted = started;
-  fadeBrightness = brightness;
+  fadeBrightness = fadeCeiling = brightness;
   for (size_t channel = 0; channel < 4; ++channel) {
     const unsigned base = channel == 3 ? BUILTIN_LED_BRIGHTNESS : 255;
     const uint8_t configuredDuty = (base * brightness + 50) / 100;
@@ -456,10 +666,10 @@ void renderIndication() {
       : bleConnected && (resumeWithoutFlash ||
                          confirmedGeneration == bleGeneration.load())
           ? Indication::Stale
-      : pairingOpen()                      ? Indication::Pairing
-      : esp_ble_get_bond_device_num() == 0 ? Indication::Unpaired
-      : bleConnected                       ? Indication::Stale
-                                           : Indication::Waiting;
+      : pairingOpen()              ? Indication::Pairing
+      : unpairedForIndication(now) ? Indication::Unpaired
+      : bleConnected               ? Indication::Stale
+                                   : Indication::Waiting;
   if (next != indication) {
     indication = next;
     indicationStarted = now;
@@ -497,7 +707,7 @@ void renderIndication() {
       if (fadeBrightness) {
         for (size_t channel = 0; channel < 4; ++channel)
           levels[channel] = std::min<uint32_t>(
-              255, remaining * fadeDuties[channel] * brightness /
+              255, remaining * fadeDuties[channel] * fadeCeiling /
                        (fadeDuration * fadeBrightness));
       }
       outputLeds(levels[0], levels[1], levels[2], levels[3], 100);
@@ -566,7 +776,8 @@ void diagnostic() {
       "authenticated=%d pairing=%d bonds=%d age_ms=%lu accepted=%lu mode=%s "
       "red_pwm=%u yellow_pwm=%u green_pwm=%u builtin_pwm=%u builtin_pin=%d "
       "brightness=%u gatt_change_manual=%d gatt_change_requests=%lu "
-      "gatt_change_request=%d gatt_change_result=%d\n",
+      "gatt_change_request=%d gatt_change_result=%d gatt_schema=%u "
+      "gatt_schema_acks=%lu gatt_change_skips=%lu\n",
       appliedStatus, duties[0] > 0, duties[1] > 0, duties[2] > 0,
       bleConnected ? "ble" : "serial", bleConnected,
       bleConnected && authenticated.load(), pairingOpen(),
@@ -576,7 +787,10 @@ void diagnostic() {
       duties[1], duties[2], duties[3], BUILTIN_LED_PIN, brightness,
       serviceChangeManual.load(),
       static_cast<unsigned long>(serviceChangeRequests.load()),
-      serviceChangeRequestResult.load(), serviceChangeResult.load());
+      serviceChangeRequestResult.load(), serviceChangeResult.load(),
+      static_cast<unsigned>(GATT_SCHEMA),
+      static_cast<unsigned long>(schemaAcks.load()),
+      static_cast<unsigned long>(serviceChangeSkips.load()));
 }
 
 // The version rides on its own line: INFO parsers match the pair line exactly.
@@ -637,6 +851,7 @@ void setup() {
   Serial.printf("gatt_change_manual=%d result=%u\n", serviceChangeManual.load(),
                 changeModeResult);
   BLEDevice::setCustomGattsHandler(gattEvents);
+  BLEDevice::setCustomGapHandler(schema::gapEvents);
   BLEDevice::setSecurityCallbacks(&securityCallbacks);
   BLESecurity security;
   security.setAuthenticationMode(ESP_LE_AUTH_REQ_SC_BOND);
@@ -669,7 +884,14 @@ void setup() {
   BLECharacteristic* version = service->createCharacteristic(
       VERSION_UUID, BLECharacteristic::PROPERTY_READ);
   version->setValue(std::string(FIRMWARE_VERSION));
+  BLECharacteristic* confirmation = service->createCharacteristic(
+      SCHEMA_UUID,
+      BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_WRITE);
+  confirmation->setAccessPermissions(ESP_GATT_PERM_READ_ENCRYPTED |
+                                     ESP_GATT_PERM_WRITE_ENCRYPTED);
+  confirmation->setCallbacks(&schema::callbacks);
   service->start();
+  schema::handle = confirmation->getHandle();
   BLEAdvertising* advertising = BLEDevice::getAdvertising();
   BLEAdvertisementData advertisement, scanResponse;
   advertisement.setFlags(ESP_BLE_ADV_FLAG_GEN_DISC |
@@ -700,8 +922,13 @@ void synchronizeBleConnection() {
     // The one-slot connection queue can coalesce a disconnect and reconnect.
     if (statusFromBle) {
       if (lit || fadeDuration) {
-        if (!resumeWithoutFlash)
-          startStatusFade(DISCONNECT_FADE_MS, bleDisconnectedAt.load());
+        if (!resumeWithoutFlash) {
+          const uint32_t drop = bleDisconnectedAt.load();
+          const uint32_t age = drop - lastStatus;
+          const uint32_t left =
+              age < STATUS_TIMEOUT_MS ? STATUS_TIMEOUT_MS - age : 0;
+          startStatusFade(std::min(DISCONNECT_FADE_MS, left), drop);
+        }
         hasStatus = false;
         showStatus('N');
       }

@@ -30,9 +30,13 @@ LED_SCENARIOS = (
 PROTOCOL_SCENARIOS = (
     "protocol",
     "pairing",
+    "bond-indication",
     "races",
     "name",
     "gatt-change",
+    "gatt-ack",
+    "gatt-new-bond",
+    "gatt-fallback",
     "gatt-mode-failed",
 )
 
@@ -49,6 +53,7 @@ def firmware_binary(
         "BLEDevice.h",
         "BLEServer.h",
         "esp_gatts_api.h",
+        "esp_random.h",
         "nvs.h",
         "freertos/FreeRTOS.h",
         "freertos/queue.h",

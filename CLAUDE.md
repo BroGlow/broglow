@@ -154,10 +154,13 @@ grant or board operation: record those acceptance checks separately.
   `BroGlow.app/Contents/Resources` so the tray can flash from inside the bundle.
   The popover's Lamp details carry a Firmware section (`renderFirmware` in
   popover.js): the BLE worker reads each lamp's version characteristic once per
-  connection into `DeviceStatus.firmware`, the payload adds `usb_present` and the
-  bundled version, and **Update firmware** (or **Flash new board** with `force` for a
-device that gives no BroGlow INFO reply) runs `flash::update` on a tray thread
-  with progress events (`FirmwareProgress`/`FirmwareFinished`). `flash_busy`
+  connection into `DeviceStatus.firmware`. The popover compares numeric versions,
+  including same-day revisions. `flash::update` rechecks INFO on the tray worker
+  before writing and confirms an identity-only reply twice for legacy updates.
+  Only CLI `--force` allows downgrades or unrecognized output. The popover's
+  `force` comes from a separate **Flash new board** button for a silent USB
+  device. USB I/O errors always stop flashing. The tray reports progress through
+  `FirmwareProgress`/`FirmwareFinished`. `flash_busy`
   pauses USB setup and lamp edits like `setup_busy` does.
 - **led.rs** — USB detection/driver, aggregate-to-byte mapping, transport dispatch,
   and fresh cross-process worker status in `lamp-status.json`.

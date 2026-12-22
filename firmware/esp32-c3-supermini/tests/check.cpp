@@ -65,7 +65,14 @@ struct MockEsp {
   uint64_t getEfuseMac() { return 0x244592936314ULL; }
 } ESP;
 
-constexpr int ESP_OK = 0, ESP_GATT_PERM_WRITE_ENCRYPTED = 0x20;
+constexpr int ESP_OK = 0, ESP_GATT_OK = 0, ESP_GATT_PERM_WRITE_ENCRYPTED = 0x20,
+              ESP_GATT_PERM_READ_ENCRYPTED = 2;
+constexpr int CONFIG_BT_SMP_MAX_BONDS = 15;
+constexpr int BLE_ADDR_TYPE_PUBLIC = 0, BLE_ADDR_TYPE_RANDOM = 1;
+void esp_fill_random(void* out, size_t size) {
+  static uint8_t sample = 0;
+  std::memset(out, ++sample, size);
+}
 using nvs_handle_t = unsigned;
 constexpr int NVS_READWRITE = 1;
 std::string storedLampName;
@@ -102,13 +109,27 @@ constexpr int ESP_BLE_SM_ONLY_ACCEPT_SPECIFIED_SEC_AUTH = 6;
 struct esp_ble_auth_cmpl_t {
   bool success;
   uint8_t fail_reason;
+  uint8_t bd_addr[6]{};
 };
 struct esp_ble_bond_dev_t {
   uint8_t bd_addr[6];
+  struct {
+    uint8_t key_mask;
+    struct {
+      uint8_t static_addr[6];
+      uint8_t addr_type;
+    } pid_key;
+  } bond_key{};
 };
+bool bondListFails = false;
 std::vector<esp_ble_bond_dev_t> mockBonds;
-int esp_ble_get_bond_device_num() { return static_cast<int>(mockBonds.size()); }
+unsigned bondCountReads = 0;
+int esp_ble_get_bond_device_num() {
+  ++bondCountReads;
+  return static_cast<int>(mockBonds.size());
+}
 int esp_ble_get_bond_device_list(int* count, esp_ble_bond_dev_t* output) {
+  if (bondListFails) return -1;
   *count = std::min(*count, static_cast<int>(mockBonds.size()));
   std::memcpy(output, mockBonds.data(), *count * sizeof(*output));
   return ESP_OK;
@@ -147,15 +168,32 @@ struct BLESecurity {
 };
 
 using esp_gatt_if_t = uint8_t;
+enum esp_gap_ble_cb_event_t {
+  ESP_GAP_BLE_KEY_EVT,
+  ESP_GAP_BLE_REMOVE_BOND_DEV_COMPLETE_EVT
+};
+struct esp_ble_gap_cb_param_t {};
 enum esp_gatts_cb_event_t {
   ESP_GATTS_CONNECT_EVT,
   ESP_GATTS_DISCONNECT_EVT,
+  ESP_GATTS_WRITE_EVT,
   ESP_GATTS_SEND_SERVICE_CHANGE_EVT
 };
 struct esp_ble_gatts_cb_param_t {
   struct {
     uint8_t remote_bda[6];
+    uint16_t conn_id;
   } connect;
+  struct {
+    uint16_t conn_id;
+    uint8_t bda[6];
+  } read;
+  struct {
+    uint16_t conn_id, handle, offset, len;
+    uint8_t bda[6];
+    bool need_rsp, is_prep;
+    uint8_t* value;
+  } write;
   struct {
     int status;
   } service_change;
@@ -184,6 +222,7 @@ int esp_ble_gatts_send_service_change_indication(esp_gatt_if_t interface,
 struct BLECharacteristic;
 struct BLEServer;
 struct BLECharacteristicCallbacks {
+  virtual void onRead(BLECharacteristic*, esp_ble_gatts_cb_param_t*) {}
   virtual void onWrite(BLECharacteristic*) {}
   virtual ~BLECharacteristicCallbacks() = default;
 };
@@ -199,6 +238,7 @@ struct BLECharacteristic {
   std::string value, uuid;
   int properties = 0;
   int permissions = 0;
+  uint16_t getHandle() const { return 11; }
   void setCallbacks(BLECharacteristicCallbacks* value) { callbacks = value; }
   std::string getValue() { return value; }
   void setValue(const std::string& bytes) { value = bytes; }
@@ -211,13 +251,15 @@ struct BLECharacteristic {
     return true;
   }
 } characteristic, brightnessCharacteristic, nameCharacteristic,
-    versionCharacteristic;
+    versionCharacteristic, schemaCharacteristic;
 struct BLEService {
   std::string uuid;
   bool started = false;
   BLECharacteristic* createCharacteristic(const char* value, int properties) {
     auto* target =
-        std::string(value) == "7d2ea28e-f7bd-485a-bd9d-92ad6ecfe93e"
+        std::string(value) == "7d2ea28f-f7bd-485a-bd9d-92ad6ecfe93e"
+            ? &schemaCharacteristic
+        : std::string(value) == "7d2ea28e-f7bd-485a-bd9d-92ad6ecfe93e"
             ? &versionCharacteristic
         : std::string(value) == "7d2ea28d-f7bd-485a-bd9d-92ad6ecfe93e"
             ? &nameCharacteristic
@@ -289,6 +331,9 @@ struct BLEDevice {
   static inline std::string name;
   static inline BLESecurityCallbacks* security = nullptr;
   static inline gatts_event_handler gattsHandler = nullptr;
+  using GapHandler = void (*)(esp_gap_ble_cb_event_t, esp_ble_gap_cb_param_t*);
+  static inline GapHandler gapHandler = nullptr;
+  static void setCustomGapHandler(GapHandler value) { gapHandler = value; }
   static void init(const std::string& value) { name = value; }
   static void setCustomGattsHandler(gatts_event_handler value) {
     gattsHandler = value;
@@ -425,6 +470,12 @@ void protocolChecks() {
   assert(versionCharacteristic.properties == BLECharacteristic::PROPERTY_READ);
   assert(!(versionCharacteristic.permissions & ESP_GATT_PERM_WRITE_ENCRYPTED));
   assert(versionCharacteristic.value == version);
+  assert(schemaCharacteristic.uuid == "7d2ea28f-f7bd-485a-bd9d-92ad6ecfe93e");
+  assert(
+      schemaCharacteristic.properties ==
+      (BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_WRITE));
+  assert(schemaCharacteristic.permissions ==
+         (ESP_GATT_PERM_READ_ENCRYPTED | ESP_GATT_PERM_WRITE_ENCRYPTED));
   const std::string versionLine = "version=" + version + "\n";
   assert(Serial.output.find(versionLine) != std::string::npos);
   Serial.output.clear();
@@ -565,6 +616,33 @@ void pairingChecks() {
   assert(BLEDevice::security->onSecurityRequest());
   ++now;
   assert(!BLEDevice::security->onSecurityRequest());
+}
+
+void bondIndicationChecks() {
+  bondedBoot();
+  const auto initial = bondCountReads;
+  for (int i = 0; i < 60000; ++i) loop();
+  assert(indication == Indication::Waiting && bondCountReads - initial == 60);
+  mockBonds.clear();
+  BLEDevice::gapHandler(ESP_GAP_BLE_REMOVE_BOND_DEV_COMPLETE_EVT, nullptr);
+  loop();
+  assert(indication == Indication::Unpaired);
+  mockBonds = {{{1}}};
+  BLEDevice::security->onAuthenticationComplete({true, 0});
+  loop();
+  assert(indication == Indication::Waiting);
+
+  // Even if an event is lost, the serial diagnostic is live and the display
+  // catches up at the next refresh, including across millis() wrap.
+  at(UINT32_MAX - 500);
+  mockBonds.clear();
+  Serial.output.clear();
+  feed("?\n");
+  assert(Serial.output.find(" bonds=0 ") != std::string::npos);
+  at(498);
+  assert(indication == Indication::Waiting);
+  at(499);
+  assert(indication == Indication::Unpaired);
 }
 
 void indicationChecks() {
@@ -911,6 +989,18 @@ void disconnectFadeChecks() {
   expectLamp(0, 0, 0, 0);
   statusAt(waitingAt + 180002, "G");
   expectLamp(0, 0, 128, BUILTIN_LED_BRIGHTNESS / 2);
+
+  // A disconnect during the stale fade cannot push its deadline back.
+  const uint32_t sent = UINT32_MAX - 9500;
+  statusAt(sent, "R");
+  at(sent + 4999);
+  at(sent + 5000);
+  checkAt(sent + 8999, 25, 0, 0, 0);
+  now = sent + 9000;
+  disconnectPeer();
+  checkAt(sent + 9500, 12, 0, 0, 0);
+  checkAt(sent + 10000, 0, 0, 0, 0);
+  assert(indication == Indication::Waiting);
 }
 
 void startupChecks(bool live) {
@@ -1169,6 +1259,21 @@ void fadeBrightnessChecks() {
   connectPeer();
   statusAt(13001, "R");
   expectLamp(64, 0, 0, BUILTIN_LED_BRIGHTNESS / 4);
+
+  // The host sends brightness before status. Never brighten the old color.
+  brightnessAt(14000, 10);
+  now = 15000;
+  disconnectPeer();
+  loop();
+  checkAt(15499, 21, 0, 0, 0);
+  connectPeer();
+  brightnessAt(15500, 100);
+  expectLamp(21, 0, 0, 0);
+  brightnessAt(15501, 0);
+  brightnessAt(15502, 100);
+  expectLamp(0, 0, 0, 0);
+  statusAt(15503, "G");
+  expectLamp(0, 0, 255, BUILTIN_LED_BRIGHTNESS);
 }
 
 void nameChecks() {
@@ -1213,11 +1318,19 @@ void nameChecks() {
   nameApplyFails = true;
   nameCharacteristic.write("Office");
   loop();
-  assert(BLEDevice::name == "BroGlow Home" && savedLampName == "Home");
+  assert(BLEDevice::name == "BroGlow Home" && storedLampName == "Office");
+  nameApplyFails = false;
+  nameCharacteristic.write("Home");
+  loop();
+  assert(storedLampName == "Home");  // Reverting must survive reboot.
+  nameApplyFails = true;
+  nameCharacteristic.write("Office");
+  loop();
+  const int committed = nameCommits;
   nameApplyFails = false;
   nameCharacteristic.write("Office");
   loop();
-  assert(BLEDevice::name == "BroGlow Office");
+  assert(BLEDevice::name == "BroGlow Office" && nameCommits == committed);
   nameCharacteristic.write("Home");
   loop();
   nameCharacteristic.write("Old connection");
@@ -1266,6 +1379,207 @@ void serviceChangeChecks(bool modeFailure) {
   }
   assert(mockBonds.size() == 1 && !BLEDevice::security->onSecurityRequest());
 }
+// A pseudo-address and an identity address for each of two bonded Macs.
+// All links deliberately reuse the same conn_id.
+void schemaBoot() {
+  bondedBoot();
+  mockBonds = {{{0x41}, {ESP_BLE_ID_KEY_MASK, {{1}, BLE_ADDR_TYPE_PUBLIC}}},
+               {{0x42}, {ESP_BLE_ID_KEY_MASK, {{2}, BLE_ADDR_TYPE_PUBLIC}}}};
+}
+uint8_t connectedAddress = 0;
+void join(uint8_t address, bool expectRequest) {
+  if (bleLinkConnected) disconnectPeer();
+  connectPeer();
+  esp_ble_gatts_cb_param_t p{};
+  p.connect.conn_id = 42;
+  p.connect.remote_bda[0] = address;
+  connectedAddress = address;
+  const unsigned before = mockChangeRequests;
+  BLEDevice::gattsHandler(ESP_GATTS_CONNECT_EVT, 7, &p);
+  assert(mockChangeRequests == before + expectRequest);
+  if (expectRequest) assert(mockChangeAddress[0] == address);
+}
+void auth(uint8_t address) {
+  BLEDevice::security->onAuthenticationComplete({true, 0, {address}});
+}
+std::string challenge() {
+  esp_ble_gatts_cb_param_t p{};
+  p.read.conn_id = 42;
+  p.read.bda[0] = connectedAddress;
+  schemaCharacteristic.callbacks->onRead(&schemaCharacteristic, &p);
+  return schemaCharacteristic.value;
+}
+void initialWrites() {
+  brightnessCharacteristic.write(std::string(1, 80));
+  characteristic.write("G");
+  nameCharacteristic.write(std::string(1, '\0'));
+}
+std::string reply() {
+  initialWrites();
+  auto bytes = challenge();
+  assert(bytes.size() == 10 && bytes[0] == '?' && bytes[1] == 1);
+  bytes[0] = '!';
+  return bytes;
+}
+void answer(std::string bytes, bool prepared = false, uint16_t conn = 42) {
+  esp_ble_gatts_cb_param_t p{};
+  p.write.conn_id = conn;
+  p.write.bda[0] = connectedAddress;
+  p.write.handle = schemaCharacteristic.getHandle();
+  p.write.need_rsp = true;
+  p.write.is_prep = prepared;
+  p.write.len = bytes.size();
+  p.write.value = reinterpret_cast<uint8_t*>(bytes.data());
+  BLEDevice::gattsHandler(ESP_GATTS_WRITE_EVT, 7, &p);
+}
+void schemaAckChecks() {
+  schemaBoot();
+  join(0x41, true);
+  initialWrites();
+  assert(challenge().empty());
+  join(0x41, true);
+  auth(1);
+  brightnessCharacteristic.write(std::string(1, 80));
+  characteristic.write("G");
+  nameCharacteristic.write("");
+  assert(challenge().empty());  // the empty name never reached the name queue
+  const auto first = reply();
+  answer(first);
+  answer(first);
+  assert(schemaAcks == 1 && acceptedStatuses == 0 && nameCommits == 0);
+  join(2, true);
+  auth(0x42);
+  answer(reply());
+  join(1, false);
+  auth(1);
+  const auto second = reply();
+  assert(first != second);
+  answer(first);   // previous generation, same conn_id
+  answer(second);  // each challenge gets only one attempt
+  join(0x41, true);
+  join(0x42, false);  // the other Mac still had its own confirmation
+  auth(2);
+  brightnessAt(10, 80);
+  statusAt(20, "G");  // old app: no explicit confirmation
+  join(2, true);
+  auth(2);
+  answer(reply());
+  join(2, false);
+  join(2, true);  // interrupted before authentication
+  assert(serviceChangeSkips == 3 && schemaAcks == 3);
+  feed("?\n");
+  assert(Serial.output.find(
+             "gatt_schema=1 gatt_schema_acks=3 gatt_change_skips=3") !=
+         std::string::npos);
+}
+
+void newBondChecks() {
+  schemaBoot();
+  openPairing();
+  join(0x43, true);  // no record yet
+  BLEDevice::gapHandler(ESP_GAP_BLE_KEY_EVT, nullptr);
+  mockBonds.push_back(
+      {{0x43}, {ESP_BLE_ID_KEY_MASK, {{0xc3}, BLE_ADDR_TYPE_RANDOM}}});
+  auth(0xc3);
+  answer(reply());
+  now += PAIRING_MS;
+  join(0xc3, false);
+  auth(0x43);
+  answer(reply());
+  // Without a PID, even a matching stored address is insufficient.
+  mockBonds.back().bond_key.key_mask = 0;
+  join(0x43, true);
+  auth(0x43);
+  initialWrites();
+  assert(challenge().empty());
+  mockBonds.back().bond_key.key_mask = ESP_BLE_ID_KEY_MASK;
+  join(0x43, true);
+  auth(0x43);
+  answer(reply());
+  BLEDevice::security->onAuthenticationComplete({false, 5, {0x43}});
+  join(0x43, true);
+}
+
+void schemaFallbackChecks() {
+  schemaBoot();
+  join(1, true);
+  auth(1);
+  auto bad = reply();
+  ++bad[1];  // different layout, same brightness UUID
+  answer(bad);
+  answer(challenge());  // raw echo
+  answer(reply().substr(0, 9));
+  answer(reply(), true);
+  answer(reply(), false, 43);
+  auto wrongMac = reply();
+  connectedAddress = 2;
+  answer(wrongMac);
+  connectedAddress = 1;
+  auto expired = reply();
+  now += 3000;
+  answer(expired);
+  auto late = reply();
+  disconnectPeer();
+  answer(late);
+  assert(schemaAcks == 0);
+  join(1, true);
+  auth(2);  // mismatched peer
+  initialWrites();
+  assert(challenge().empty());
+  join(1, true);
+  auth(1);
+  answer(reply());
+  join(0x45, true);  // unresolved RPA
+  auth(0x45);
+  initialWrites();
+  assert(challenge().empty());
+  join(1, true);
+  auth(1);
+  answer(reply());
+  bondListFails = true;
+  join(1, true);
+  bondListFails = false;
+  mockBonds.push_back(mockBonds.front());
+  mockBonds.back().bd_addr[0] = 0x43;
+  join(0x41, true);
+  auth(0x41);
+  initialWrites();
+  assert(challenge().empty());  // ambiguous
+  mockBonds.pop_back();
+  join(1, true);
+  auth(1);
+  answer(reply());
+  BLEDevice::gapHandler(ESP_GAP_BLE_REMOVE_BOND_DEV_COMPLETE_EVT, nullptr);
+  join(1, true);
+  auth(1);
+  answer(reply());
+  BLEDevice::gapHandler(ESP_GAP_BLE_KEY_EVT, nullptr);
+  join(1, true);
+  auth(1);
+  answer(reply());
+  esp_ble_gatts_cb_param_t event{};
+  event.service_change.status = 5;  // late failure can only invalidate
+  BLEDevice::gattsHandler(ESP_GATTS_SEND_SERVICE_CHANGE_EVT, 7, &event);
+  mockChangeRequestResult = -1;
+  join(1, true);
+  auth(1);
+  initialWrites();
+  assert(challenge().empty());
+  mockChangeRequestResult = ESP_OK;
+  event.service_change.status = ESP_GATT_OK;
+  BLEDevice::gattsHandler(ESP_GATTS_SEND_SERVICE_CHANGE_EVT, 7, &event);
+  join(1, true);
+  auth(1);
+  answer(reply());
+  openPairing();
+  now += PAIRING_MS;
+  join(1, true);
+  auth(1);
+  answer(reply());
+  resetBonds();
+  assert(mockBonds.empty());
+  join(1, true);
+}
 int main(int argc, char** argv) {
   assert(argc == 2);
   const std::string scenario = argv[1];
@@ -1273,6 +1587,8 @@ int main(int argc, char** argv) {
     protocolChecks();
   else if (scenario == "pairing")
     pairingChecks();
+  else if (scenario == "bond-indication")
+    bondIndicationChecks();
   else if (scenario == "indications")
     indicationChecks();
   else if (scenario == "brightness")
@@ -1297,6 +1613,12 @@ int main(int argc, char** argv) {
     nameChecks();
   else if (scenario == "gatt-change")
     serviceChangeChecks(false);
+  else if (scenario == "gatt-ack")
+    schemaAckChecks();
+  else if (scenario == "gatt-new-bond")
+    newBondChecks();
+  else if (scenario == "gatt-fallback")
+    schemaFallbackChecks();
   else if (scenario == "gatt-mode-failed")
     serviceChangeChecks(true);
   else

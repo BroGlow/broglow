@@ -1496,6 +1496,85 @@ test('preview requires an enabled connected wireless lamp but saving does not', 
   assert.equal(commands('set_led').length, 0);
 });
 
+test('a USB probe cannot turn an update press into permission to flash a new board', () => {
+  const { element, listeners, update, click, commands } = lampPage();
+  const show = broglow => update(lamp({
+    firmware: { available: '2026.12.23' }, usb_present: true,
+    usb_lamp: { version: broglow ? '2026.12.22' : null, broglow },
+  }));
+  show(true);
+  const button = element('lampflash');
+  assert.equal(button.textContent, 'Update to 2026.12.23');
+  const press = { target: button, pointerId: 7, button: 0 };
+  listeners.pointerdown(press);
+  show(false);
+  listeners.pointerup(press);
+  click(button.id);
+  assert.deepEqual(commands('update_firmware'), []);
+  assert.equal(button.disabled, true);
+  const blank = element('lampflashnew');
+  assert.equal(blank.hidden, false);
+  show(true);
+  click(blank.id);
+  assert.deepEqual(commands('update_firmware'), []);
+  show(false);
+  click(blank.id);
+  assert.deepEqual(commands('update_firmware'), [{ cmd: 'update_firmware', force: true }]);
+});
+
+test('firmware updates require an older USB version, even on a stale click', () => {
+  const { element, update, click, commands } = lampPage();
+  const show = (version, available = '2026.10.27', broglow = true) => update(lamp({
+    firmware: { available }, usb_present: true, usb_lamp: { version, broglow },
+  }));
+  for (const [current, bundled] of [
+    ['2026.12.22', '2026.10.27'], ['2026.12.22.10', '2026.12.22.2'],
+    ['2026.12.22.1', '2026.12.22'], ['2026.12.22.0', '2026.12.22'],
+    ['1.10.0', '1.9.9'], ['preview', '2026.12.22'], ['1.0.0', 'preview'],
+  ]) {
+    show(current, bundled);
+    assert.equal(element('lampflash').hidden, true, current);
+    assert.equal(element('lampflash').disabled, true, current);
+    click('lampflash');
+    assert.equal(commands('update_firmware').length, 0);
+  }
+  show('2026.12.22');
+  assert.match(element('lampfirmwarehint').textContent, /2026.12.22.*newer/);
+  for (const current of ['1.2.0', '2026.09.30', '2026.10.27.2', null]) {
+    show(current, '2026.10.27.10');
+    assert.equal(element('lampflash').textContent, 'Update to 2026.10.27.10');
+    assert.equal(element('lampflash').disabled, false);
+  }
+  show(null, '2026.10.27', false);
+  assert.equal(element('lampflash').hidden, true);
+  assert.equal(element('lampflashnew').disabled, false);
+  show(null, '2026.10.27', null);
+  assert.match(element('lampfirmwarehint').textContent, /couldn.t read/i);
+  assert.equal(element('lampflash').hidden, true);
+  assert.equal(element('lampflashnew').hidden, true);
+  assert.equal(element('lampflashnew').disabled, true);
+  click('lampflash');
+  click('lampflashnew');
+  assert.equal(commands('update_firmware').length, 0);
+});
+
+test('Bluetooth update advice names only lamps older than the bundled firmware', () => {
+  const { element, update } = lampPage();
+  const newer = { id: 'desk', state: 'connected', firmware: '2026.12.22' };
+  const show = devices => update(lamp({
+    firmware: { available: '2026.10.27' }, names: { desk: 'Desk', home: 'Home' }, devices,
+  }));
+  show([newer]);
+  assert.match(element('lampfirmwarehint').textContent, /2026.12.22.*newer/);
+  assert.equal(element('lampfirmwarenote').hidden, true);
+  show([newer, { id: 'home', state: 'connected', firmware: '1.2.0' }]);
+  assert.equal(element('lampfirmwarehint').textContent, 'Lamp “Home” runs firmware 1.2.0.');
+  assert.equal(element('lampfirmwarenote').textContent, 'Connect it by USB to update to 2026.10.27.');
+  show([{ ...newer, firmware: 'preview' }]);
+  assert.doesNotMatch(element('lampfirmwarehint').textContent, /latest|newer/);
+  assert.equal(element('lampfirmwarenote').hidden, true);
+});
+
 test('firmware section states: facts per line, a button only for a board on USB', () => {
   const { context, element, update, click, commands, messages } = lampPage();
   const hint = () => element('lampfirmwarehint').textContent;
@@ -1520,12 +1599,12 @@ test('firmware section states: facts per line, a button only for a board on USB'
   update(lamp({ firmware, names, selected_count: 2, devices: [
     { id: 'saved-lamp', state: 'searching', firmware: '1.1.0' }, { id: 'office-id', state: 'connected', firmware: '1.0.5' }] }));
   assert.equal(hint(), 'Lamp “Home” runs firmware 1.1.0. Lamp “Office” runs firmware 1.0.5.', 'An offline lamp keeps its last known version');
-  assert.equal(note().textContent, 'Connect a lamp by USB to update to 1.2.0.');
+  assert.equal(note().textContent, 'Connect one of these lamps by USB to update to 1.2.0.');
   update(lamp({ firmware, names, selected_count: 2, devices: [
     { id: 'saved-lamp', state: 'connected', firmware: '1.1.0' }, { id: 'office-id', state: 'searching', firmware: '1.1.0' }] }));
   assert.equal(hint(), 'Lamp “Home” and Lamp “Office” run firmware 1.1.0.', 'Same version, one sentence');
   update(lamp({ firmware, devices: [{ id: 'saved-lamp', state: 'connected', firmware: '1.2.0' }] }));
-  assert.equal(hint(), 'The lamp runs firmware 1.2.0, the latest.');
+  assert.equal(hint(), 'The lamp runs firmware 1.2.0, the version included with this app.');
   assert.equal(note().hidden, true);
   update(lamp({ firmware, devices: [{ id: 'saved-lamp', state: 'connected' }] }));
   assert.equal(hint(), 'Firmware 1.2.0 is available.');
@@ -1538,15 +1617,16 @@ test('firmware section states: facts per line, a button only for a board on USB'
   assert.equal(button().hidden, true);
   update(lamp({ firmware, usb_present: true, usb_lamp: { id: null, version: null, broglow: false } }));
   assert.equal(hint(), 'No BroGlow reply from the USB device.');
-  assert.equal(note().textContent, 'Flash new board writes firmware 1.2.0 to a blank ESP32-C3.');
-  assert.equal(button().textContent, 'Flash new board');
-  assert.equal(button().disabled, false);
-  click('lampflash');
+  assert.match(note().textContent, /new ESP32-C3.*overwrites existing firmware/);
+  assert.equal(button().disabled, true);
+  assert.equal(element('lampflashnew').textContent, 'Flash new board');
+  assert.equal(element('lampflashnew').disabled, false);
+  click('lampflashnew');
   assert.deepEqual(commands('update_firmware'), [{ cmd: 'update_firmware', force: true }], 'A blank board is written only with force');
   context.window.__firmwareResult('Flashed and verified firmware 1.2.0.', null);
   messages.length = 0;
   update(lamp({ firmware, usb_present: true, names, usb_lamp: { id: 'saved-lamp', version: '1.2.0', broglow: true } }));
-  assert.equal(hint(), 'Lamp “Home” on USB runs firmware 1.2.0, the latest.');
+  assert.equal(hint(), 'Lamp “Home” on USB runs firmware 1.2.0, the version included with this app.');
   assert.equal(button().hidden, true, 'Nothing to write');
   click('lampflash');
   assert.equal(commands('update_firmware').length, 0);
@@ -1561,7 +1641,8 @@ test('firmware section states: facts per line, a button only for a board on USB'
   update(lamp({ firmware, usb_present: true, usb_lamp: { id: null, version: null, broglow: true } }));
   assert.equal(hint(), 'The lamp on USB runs firmware without a version.');
   update(lamp({ firmware, usb_present: true, transport: 'usb', usb_lamp: null }));
-  assert.equal(hint(), 'Firmware 1.2.0 is ready for the lamp on USB.', 'USB mirroring holds the cable: no probe, the write pauses it');
+  assert.match(hint(), /check.*USB/i, 'USB mirroring holds the cable until the version check');
+  assert.equal(button().textContent, 'Check and update');
   assert.equal(button().disabled, false);
 
   // Writing: progress, blocked controls, outcome, retry.
@@ -1572,7 +1653,7 @@ test('firmware section states: facts per line, a button only for a board on USB'
   assert.deepEqual(commands('update_firmware'), [{ cmd: 'update_firmware' }]);
   assert.equal(button().textContent, 'Updating…');
   assert.equal(hint(), 'Writing firmware 1.2.0… 0%');
-  for (const id of ['lampflash', 'lampadd', 'lampidentify-0', 'lampcontrol', 'brightness', 'lampforget-0']) {
+  for (const id of ['lampflash', 'lampflashnew', 'lampadd', 'lampidentify-0', 'lampcontrol', 'brightness', 'lampforget-0']) {
     assert.equal(element(id).disabled, true, id);
   }
   assert.equal(element('lampadd').textContent, 'Add lamp', 'A firmware write is not USB setup');

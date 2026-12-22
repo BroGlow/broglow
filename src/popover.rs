@@ -128,8 +128,7 @@ pub enum PopoverMsg {
     },
     /// Identify the single USB lamp and remember its Bluetooth identity.
     AddLamp,
-    /// Write the bundled firmware to the single USB lamp. `force` also
-    /// writes a board that gives no BroGlow INFO reply (new or damaged).
+    /// `force` selects Flash new board, never the CLI downgrade override.
     UpdateFirmware {
         #[serde(default)]
         force: bool,
@@ -356,15 +355,27 @@ struct UsbLampPayload {
     /// The remembered Bluetooth lamp this board was paired as, if any.
     id: Option<String>,
     version: Option<String>,
-    /// False when the device gave no BroGlow INFO reply.
-    broglow: bool,
+    /// False for no BroGlow INFO reply, null on a USB or protocol error.
+    broglow: Option<bool>,
 }
 
 /// The tray's view of the lamp on USB, refreshed by a background INFO probe.
 pub(crate) struct UsbLamp {
     pub(crate) port: String,
-    pub(crate) info: Option<crate::flash::LampInfo>,
+    pub(crate) info: anyhow::Result<Option<crate::flash::LampInfo>>,
     pub(crate) at: Instant,
+}
+
+impl UsbLamp {
+    fn payload(&self, cfg: &config::Config) -> UsbLampPayload {
+        let reply = self.info.as_ref().ok();
+        let info = reply.and_then(Option::as_ref);
+        UsbLampPayload {
+            id: info.and_then(|lamp| cfg.usb_lamps.get(&lamp.identity).cloned()),
+            version: info.and_then(|lamp| lamp.version.clone()),
+            broglow: reply.map(Option::is_some),
+        }
+    }
 }
 
 /// The Lamp details firmware section: what this release can write, and
@@ -936,14 +947,7 @@ fn build_payload(
             // five-second tick would otherwise offer a write to thin air.
             usb_lamp: usb_lamp
                 .filter(|_| crate::led::board_present_cached())
-                .map(|lamp| UsbLampPayload {
-                    id: lamp
-                        .info
-                        .as_ref()
-                        .and_then(|info| cfg.usb_lamps.get(&info.identity).cloned()),
-                    version: lamp.info.as_ref().and_then(|info| info.version.clone()),
-                    broglow: lamp.info.is_some(),
-                }),
+                .map(|lamp| lamp.payload(cfg)),
             firmware: FirmwarePayload {
                 available: crate::flash::bundled_version(),
                 busy: flash.0,
@@ -1296,6 +1300,30 @@ mod tests {
             .find(|row| row["id"] == "ordinary")
             .unwrap();
         assert!(ordinary.get("questionSkippedAt").is_none());
+    }
+
+    #[test]
+    fn usb_payload_distinguishes_failed_probe_no_reply_and_legacy_lamp() {
+        let mut cfg = Config::default();
+        cfg.usb_lamps.insert("001122334455".into(), "desk".into());
+        let payload = |info| {
+            let lamp = super::UsbLamp {
+                port: "test".into(),
+                info,
+                at: std::time::Instant::now(),
+            };
+            serde_json::to_value(lamp.payload(&cfg)).unwrap()
+        };
+        assert!(payload(Err(anyhow::anyhow!("port busy")))["broglow"].is_null());
+        assert_eq!(payload(Ok(None))["broglow"], false);
+        let legacy = payload(Ok(Some(crate::flash::LampInfo {
+            identity: "001122334455".into(),
+            version: None,
+        })));
+        assert_eq!(
+            legacy,
+            serde_json::json!({"broglow": true, "version": null, "id": "desk"})
+        );
     }
 
     #[test]

@@ -1,6 +1,26 @@
 //! USB-assisted BLE setup. One LED worker drives every remembered nearby lamp.
 use crate::config::{self, read_config_strict as read_setup_config, Config, LedTransport};
 
+const SERVICE_UUID: &str = "7d2ea28a-f7bd-485a-bd9d-92ad6ecfe93e";
+
+/// USB flashing and pairing must agree on what identifies a BroGlow lamp.
+pub(crate) fn usb_pair_identity(line: &str) -> anyhow::Result<&str> {
+    let identity = line
+        .trim_end_matches(['\r', '\n'])
+        .strip_prefix("broglow_pair identity=")
+        .and_then(|s| s.strip_suffix(SERVICE_UUID))
+        .and_then(|s| s.strip_suffix(" service="))
+        .ok_or_else(|| anyhow::anyhow!("USB reply is not the expected BroGlow pairing protocol"))?;
+    anyhow::ensure!(
+        identity.len() == 12
+            && identity
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "USB reply has an invalid six-byte lamp identity"
+    );
+    Ok(identity)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SetupMode {
     Manual,
@@ -261,10 +281,10 @@ mod mac {
     use super::*;
     use anyhow::{bail, Context, Result};
     use btleplug::api::{
-        Central, CentralEvent, CentralState, CharPropFlags, Manager as _, Peripheral as _,
-        RetrievePeripheralsOptions, ScanFilter, WriteType,
+        Central, CentralEvent, CentralState, CharPropFlags, Characteristic, Manager as _,
+        Peripheral as _, RetrievePeripheralsOptions, ScanFilter, Service, WriteType,
     };
-    use btleplug::platform::{Adapter, Manager, Peripheral};
+    use btleplug::platform::{Adapter, Manager, Peripheral, PeripheralId};
     use futures_util::{future::LocalBoxFuture, stream::FuturesUnordered, FutureExt, StreamExt};
     use std::cell::{Cell, RefCell};
     use std::{
@@ -277,12 +297,17 @@ mod mac {
     use tokio::time::{sleep, timeout, Instant};
     use uuid::Uuid;
 
-    const SERVICE: Uuid = Uuid::from_u128(0x7d2ea28a_f7bd_485a_bd9d_92ad6ecfe93e);
+    const SERVICE: Uuid = match Uuid::try_parse(SERVICE_UUID) {
+        Ok(service) => service,
+        Err(_) => panic!("Invalid BroGlow service UUID"),
+    };
     const STATUS: Uuid = Uuid::from_u128(0x7d2ea28b_f7bd_485a_bd9d_92ad6ecfe93e);
     const BRIGHTNESS: Uuid = Uuid::from_u128(0x7d2ea28c_f7bd_485a_bd9d_92ad6ecfe93e);
     const NAME: Uuid = Uuid::from_u128(0x7d2ea28d_f7bd_485a_bd9d_92ad6ecfe93e);
     /// Read-only firmware version string (firmware 1.2.0 and later).
     const VERSION: Uuid = Uuid::from_u128(0x7d2ea28e_f7bd_485a_bd9d_92ad6ecfe93e);
+    const SCHEMA: Uuid = Uuid::from_u128(0x7d2ea28f_f7bd_485a_bd9d_92ad6ecfe93e);
+    const GATT_SCHEMA: u8 = 1;
     const POLL: Duration = Duration::from_millis(250);
     const HEARTBEAT: Duration = Duration::from_secs(2);
     const OP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -658,20 +683,7 @@ mod mac {
     }
 
     fn parse_pair_identity(line: &str) -> Result<[u8; 6]> {
-        let line = line.trim_end_matches(['\r', '\n']);
-        let identity = line
-            .strip_prefix("broglow_pair identity=")
-            .and_then(|s| s.strip_suffix(&format!(" service={SERVICE}")))
-            .context(
-                "USB reply is not the expected BroGlow pairing protocol; update the C3 firmware",
-            )?;
-        anyhow::ensure!(
-            identity.len() == 12
-                && identity
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
-            "USB reply has an invalid six-byte lamp identity"
-        );
+        let identity = usb_pair_identity(line)?;
         let mut bytes = [0; 6];
         for (i, byte) in bytes.iter_mut().enumerate() {
             *byte = u8::from_str_radix(&identity[i * 2..i * 2 + 2], 16)?;
@@ -1300,7 +1312,7 @@ mod mac {
             match discovered {
                 Ok(peripheral) => {
                     publish("connecting", "Connecting to saved lamp");
-                    let result = drive(&peripheral, keep, &publish, &firmware).await;
+                    let result = drive(adapter, &peripheral, keep, &publish, &firmware).await;
                     // Cancelling a Rust future doesn't cancel a native pending connect.
                     let _ = timeout(Duration::from_secs(2), peripheral.disconnect()).await;
                     if let Err(error) = result {
@@ -1375,7 +1387,113 @@ mod mac {
         label.into_bytes()
     }
 
+    // ACK only a layout this client understands, including its access properties.
+    // Compatible older or newer layouts can still run the normal lamp protocol.
+    fn schema_characteristic(service: &Service) -> Option<&Characteristic> {
+        let expected = [
+            (STATUS, CharPropFlags::WRITE),
+            (BRIGHTNESS, CharPropFlags::WRITE),
+            (NAME, CharPropFlags::WRITE),
+            (VERSION, CharPropFlags::READ),
+            (SCHEMA, CharPropFlags::READ | CharPropFlags::WRITE),
+        ];
+        let chars = &service.characteristics;
+        if service.uuid != SERVICE
+            || !service.primary
+            || chars.len() != expected.len()
+            || !expected.iter().all(|&(uuid, properties)| {
+                chars.iter().any(|c| {
+                    c.service_uuid == SERVICE
+                        && c.uuid == uuid
+                        && c.properties == properties
+                        && c.descriptors.is_empty()
+                })
+            })
+        {
+            return None;
+        }
+        chars.iter().find(|c| c.uuid == SCHEMA)
+    }
+
+    fn schema_reply(challenge: &[u8]) -> Option<[u8; 10]> {
+        let mut reply: [u8; 10] = challenge.try_into().ok()?;
+        if reply[..2] != [b'?', GATT_SCHEMA] {
+            return None;
+        }
+        reply[0] = b'!';
+        Some(reply)
+    }
+
+    // This optional exchange is off the path to the first applied status. A
+    // missing/invalid response leaves Service Changed enabled next connection.
+    async fn confirm_schema(p: &Peripheral, c: &Characteristic) {
+        let _ = timeout(Duration::from_millis(750), async {
+            if let Ok(challenge) = p.read(c).await {
+                if let Some(reply) = schema_reply(&challenge) {
+                    let _ = p.write(c, &reply, WriteType::WithResponse).await;
+                }
+            }
+        })
+        .await;
+    }
+
+    async fn with_current_services<D: Future<Output = Result<()>>>(
+        id: PeripheralId,
+        events: impl futures_util::Stream<Item = CentralEvent> + Unpin,
+        discover: impl Fn() -> D,
+        session: impl Future<Output = Result<()>>,
+    ) -> Result<()> {
+        let mut changes = events.filter(|event| {
+            std::future::ready(
+                matches!(event, CentralEvent::DeviceServicesModified(peer) if *peer == id),
+            )
+        });
+        // Let any in-flight discovery finish before starting one more. A change
+        // during connection setup can invalidate the first set of handles.
+        discover().await?;
+        match changes.next().now_or_never() {
+            Some(Some(_)) => discover().await?,
+            Some(None) => bail!("Bluetooth event stream stopped"),
+            None => {}
+        }
+        // btleplug clears its service map on invalidation. Do not write even
+        // the final N through obsolete handles, or overlap a pending native
+        // write with rediscovery. lamp_loop disconnects and retries this lamp.
+        tokio::select! {
+            biased;
+            _ = changes.next() => bail!("Lamp services changed during use; reconnecting"),
+            result = session => result,
+        }
+    }
+
     async fn drive(
+        adapter: &Adapter,
+        p: &Peripheral,
+        keep: &impl Fn() -> bool,
+        publish: &impl Fn(&str, &str),
+        firmware: &impl Fn(Option<String>),
+    ) -> Result<()> {
+        wait(
+            async {
+                // connectPeripheral on a live link never answers; reuse it.
+                if !p.is_connected().await.unwrap_or(false) {
+                    p.connect().await?;
+                }
+                Ok(())
+            },
+            keep,
+        )
+        .await?;
+        with_current_services(
+            p.id(),
+            adapter.events().await?,
+            || wait(async { Ok(p.discover_services().await?) }, keep),
+            drive_discovered(p, keep, publish, firmware),
+        )
+        .await
+    }
+
+    async fn drive_discovered(
         p: &Peripheral,
         keep: &impl Fn() -> bool,
         publish: &impl Fn(&str, &str),
@@ -1383,66 +1501,42 @@ mod mac {
     ) -> Result<()> {
         let id = Uuid::parse_str(&p.id().to_string())?;
         let target = id.to_string();
-        wait(
-            async {
-                // connectPeripheral on a live link never answers; reuse it.
-                if !p.is_connected().await.unwrap_or(false) {
-                    p.connect().await?;
-                }
-                p.discover_services().await?;
-                Ok(())
-            },
-            keep,
-        )
-        .await?;
-        let characteristic = p
-            .characteristics()
-            .into_iter()
-            .find(|c| {
-                c.service_uuid == SERVICE
-                    && c.uuid == STATUS
-                    && c.properties.contains(CharPropFlags::WRITE)
+        let services = p.services();
+        let service = services
+            .iter()
+            .find(|s| s.uuid == SERVICE)
+            .context("Saved device lacks the BroGlow service")?;
+        let find = |uuid, flags| {
+            service.characteristics.iter().find(|c| {
+                c.service_uuid == SERVICE && c.uuid == uuid && c.properties.contains(flags)
             })
+        };
+        let characteristic = find(STATUS, CharPropFlags::WRITE)
             .context("Saved device lacks the BroGlow writable status characteristic")?;
-        let brightness_characteristic = p
-            .characteristics()
-            .into_iter()
-            .find(|c| {
-                c.service_uuid == SERVICE
-                    && c.uuid == BRIGHTNESS
-                    && c.properties.contains(CharPropFlags::WRITE)
-            })
+        let brightness_characteristic = find(BRIGHTNESS, CharPropFlags::WRITE)
             .context("Saved device lacks the BroGlow writable brightness characteristic")?;
-        let name_characteristic = p
-            .characteristics()
-            .into_iter()
-            .find(|c| {
-                c.service_uuid == SERVICE
-                    && c.uuid == NAME
-                    && c.properties.contains(CharPropFlags::WRITE)
-            })
+        let name_characteristic = find(NAME, CharPropFlags::WRITE)
             .context("Saved device lacks the BroGlow writable name characteristic")?;
         // Plain read, before pairing: firmware without the characteristic is
         // simply older than the version line, not an error.
-        let version_characteristic = p.characteristics().into_iter().find(|c| {
-            c.service_uuid == SERVICE
-                && c.uuid == VERSION
-                && c.properties.contains(CharPropFlags::READ)
-        });
+        let version_characteristic = find(VERSION, CharPropFlags::READ);
         let version = match version_characteristic {
-            Some(characteristic) => wait(async { Ok(p.read(&characteristic).await?) }, keep)
+            Some(characteristic) => wait(async { Ok(p.read(characteristic).await?) }, keep)
                 .await
                 .ok()
                 .and_then(|bytes| String::from_utf8(bytes).ok())
                 .filter(|text| !text.is_empty() && text.len() <= 32),
             None => None,
         };
+        let schema = version
+            .as_ref()
+            .and_then(|_| schema_characteristic(service));
         firmware(version);
         // Set the saved brightness before any status/connection flash. This first
         // encrypted write may prompt for pairing; sample current settings again afterward.
         let initial = [config::read_config().lamp_brightness_percent(&target)];
         wait_for(async {
-            let write = p.write(&brightness_characteristic, &initial, WriteType::WithResponse);
+            let write = p.write(brightness_characteristic, &initial, WriteType::WithResponse);
             tokio::pin!(write);
             loop {
                 tokio::select! {
@@ -1468,14 +1562,12 @@ mod mac {
             )
         });
         let pulse = &pulse;
-        let setting = &brightness_characteristic;
-        let characteristic = &characteristic;
+        let setting = brightness_characteristic;
         let last_brightness = &last_brightness;
         let last_preview = &last_preview;
         let last_name = &last_name;
-        let name_characteristic = &name_characteristic;
         let result = send_updates(
-            |((byte, phase), brightness, preview, name): (_, _, _, Vec<u8>), _first| async move {
+            |((byte, phase), brightness, preview, name): (_, _, _, Vec<u8>), first| async move {
                 wait_for(
                     async {
                         if last_brightness.get() != brightness {
@@ -1529,6 +1621,11 @@ mod mac {
                     format!("Status acknowledged; brightness {brightness}% applied")
                 };
                 publish("connected", &detail);
+                if first {
+                    if let Some(c) = schema {
+                        confirm_schema(p, c).await;
+                    }
+                }
                 Ok(())
             },
             || {
@@ -1624,6 +1721,114 @@ mod mac {
                 .build()
                 .unwrap()
         }
+
+        #[test]
+        fn schema_ack_requires_the_exact_layout_and_a_fresh_challenge() {
+            let characteristic = |uuid, properties| Characteristic {
+                uuid,
+                properties,
+                service_uuid: SERVICE,
+                descriptors: Default::default(),
+            };
+            let mut service = Service {
+                uuid: SERVICE,
+                primary: true,
+                characteristics: [
+                    characteristic(STATUS, CharPropFlags::WRITE),
+                    characteristic(BRIGHTNESS, CharPropFlags::WRITE),
+                    characteristic(NAME, CharPropFlags::WRITE),
+                    characteristic(VERSION, CharPropFlags::READ),
+                ]
+                .into(),
+            };
+            assert!(schema_characteristic(&service).is_none()); // previous firmware
+            let schema = characteristic(SCHEMA, CharPropFlags::READ | CharPropFlags::WRITE);
+            service.characteristics.insert(schema.clone());
+            assert_eq!(schema_characteristic(&service), Some(&schema));
+            let extra = characteristic(Uuid::nil(), CharPropFlags::READ);
+            service.characteristics.insert(extra.clone());
+            assert!(schema_characteristic(&service).is_none());
+            service.characteristics.remove(&extra);
+            service
+                .characteristics
+                .remove(&characteristic(NAME, CharPropFlags::WRITE));
+            service
+                .characteristics
+                .insert(characteristic(NAME, CharPropFlags::WRITE_WITHOUT_RESPONSE));
+            assert!(schema_characteristic(&service).is_none());
+
+            let mut request = [b'?', 1, 0, 1, 2, 3, 252, 253, 254, 255];
+            assert_eq!(
+                schema_reply(&request),
+                Some([b'!', 1, 0, 1, 2, 3, 252, 253, 254, 255])
+            );
+            assert!(schema_reply(&request[..9]).is_none());
+            request[1] = 2;
+            assert!(schema_reply(&request).is_none());
+            request[..2].copy_from_slice(&[b'!', 1]);
+            assert!(schema_reply(&request).is_none());
+        }
+
+        #[test]
+        fn service_invalidation_is_per_lamp_and_rediscovery_is_bounded() {
+            use futures_util::stream;
+            test_runtime().block_on(async {
+                let id = PeripheralId::from(Uuid::from_u128(1));
+                let other = PeripheralId::from(Uuid::from_u128(2));
+                for (peers, attempts, usable) in [
+                    (vec![other.clone()], 1, true),
+                    (vec![id.clone(), other], 2, true),
+                    (vec![id.clone(), id.clone()], 2, false),
+                ] {
+                    let calls = Cell::new(0);
+                    let used = Cell::new(false);
+                    let events =
+                        stream::iter(peers.into_iter().map(CentralEvent::DeviceServicesModified))
+                            .chain(stream::pending());
+                    let result = with_current_services(
+                        id.clone(),
+                        events,
+                        || async {
+                            calls.set(calls.get() + 1);
+                            Ok(())
+                        },
+                        async {
+                            used.set(true);
+                            Ok(())
+                        },
+                    )
+                    .await;
+                    assert_eq!(calls.get(), attempts);
+                    assert_eq!(result.is_ok(), usable);
+                    assert_eq!(used.get(), usable);
+                }
+            });
+        }
+
+        #[test]
+        fn service_invalidation_interrupts_an_outstanding_write() {
+            test_runtime().block_on(async {
+                let id = PeripheralId::from(Uuid::from_u128(1));
+                let writing = Notify::new();
+                let events = futures_util::stream::once(async {
+                    writing.notified().await;
+                    CentralEvent::DeviceServicesModified(id.clone())
+                });
+                tokio::pin!(events);
+                let session = async {
+                    writing.notify_one();
+                    std::future::pending::<Result<()>>().await
+                };
+                let result = timeout(
+                    Duration::from_secs(1),
+                    with_current_services(id.clone(), events, || async { Ok(()) }, session),
+                )
+                .await
+                .expect("must cancel the write before the pairing timeout");
+                assert!(result.unwrap_err().to_string().contains("services changed"));
+            });
+        }
+
         #[test]
         fn expiry_pulse_through_ble_writer_without_radio() {
             test_runtime().block_on(async {

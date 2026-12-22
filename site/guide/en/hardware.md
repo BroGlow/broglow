@@ -229,15 +229,24 @@ the [firmware reference](firmware.md#pairing-feedback-and-diagnostics-without-ex
 
 ### Flash prebuilt C3 firmware
 
-Skip this for a lamp with working firmware. The Mac package contains four images and
-`firmware/esp32-c3-supermini/flash-manifest.json`, so no firmware compiler is needed.
+Use this for a new board or to update an older lamp. The Mac package includes four
+images and `firmware/esp32-c3-supermini/flash-manifest.json`. No compiler is needed.
 
-The app writes them itself. In the menu-bar app, open Lamp details: the Firmware
-section shows the version each Bluetooth lamp reports and, with a lamp on a USB data
-cable, offers **Update firmware** with a progress readout. A board that gives no
-BroGlow reply, blank from the factory, gets **Flash new board** instead; it
-writes the same images and keeps any Bluetooth pairing the board holds. The same from
-a terminal, with no serial monitor open:
+Open **Lamps → Firmware** in the menu-bar app to see the versions reported over
+Bluetooth. Connect one lamp with a USB data cable to install firmware.
+
+- **Update to …** appears for older firmware, including early BroGlow versions
+  that report only a lamp ID. BroGlow checks an ID-only reply twice before writing.
+  A lamp running the same or a newer version is left alone.
+- If USB lamp control is using the cable, **Check and update** pauses control to
+  read the version before deciding whether to write.
+- If the USB check fails or the reply is incomplete, close serial monitors and
+  reconnect the device. A separate **Flash new board** button appears only if
+  the port works and the board sends no data. Silence alone doesn't prove the
+  board is blank. Use this button only for a new ESP32-C3. It overwrites
+  existing firmware without another prompt.
+
+To update from a terminal, close serial monitors and run
 
 ```bash
 broglow flash
@@ -248,10 +257,12 @@ It finds the single ESP32 USB device, reads the current firmware version with
 4 MB flash, writes the four images at their offsets without touching NVS (Bluetooth
 bonds and the lamp name survive), resets the board and requires the new version in
 its `INFO` reply. Lamp control is paused during the write and restored afterwards.
-Options: `--port PATH` for a specific device, `--firmware DIR` for images elsewhere
-(Homebrew keeps them in `$(brew --prefix)/share/broglow/firmware/esp32-c3-supermini`),
-`--force` to rewrite the same version or a board without BroGlow firmware, and `--yes`
-to skip the prompt. A lamp that already reports the bundled version is left alone.
+Use `--port PATH` for a specific device and `--firmware DIR` for images elsewhere
+(Homebrew keeps them in `$(brew --prefix)/share/broglow/firmware/esp32-c3-supermini`).
+Use `--force` only for an intentional downgrade, a reinstall, a version BroGlow
+can't compare or a board without BroGlow firmware. It accepts unrecognized
+output from other firmware. USB I/O errors still stop the write. `--yes` skips
+the prompt and keeps the version checks in place.
 
 With a versioned Homebrew formula, the firmware lives inside that version's
 directory. If a pinned release cannot find its images, use `--firmware DIR`.
@@ -1060,7 +1071,7 @@ connected, the board ignores serial color commands; read-only diagnostics still 
 | No lamps, or `searching` repeats | Check power, firmware, range and the saved ID. A connected lamp may stop advertising, so disable other clients; compare scans with the lamp off and on. |
 | Pairing or write rejected | Hold BOOT three seconds after a normal startup, pair within 60 seconds and approve the macOS prompt promptly (about 30 seconds observed). Then try [bond recovery](#replace-a-mac-or-recover-mismatched-bonds). |
 | BOOT stops advertising | Release BOOT, press RESET and wait for a normal startup before holding BOOT for pairing. |
-| Missing characteristic | The saved device does not run BroGlow firmware; [flash it](#flash-and-recover-usb-upload) or add the correct scanned ID. |
+| Missing characteristic | Check the saved lamp ID and firmware version. After an update, macOS may still use the [old GATT service list](firmware.md#gatt-cache-after-a-firmware-upgrade). Restart the lamp and let BroGlow reconnect and rediscover its services. Keep the pairing. Only update firmware if the installed version lacks the required feature. |
 | Connected, but dark or wrong color | Check for 0% brightness, live sessions and **Settings → Mixed sessions**; disable Bluetooth and run the [wiring check](#check-the-wiring-before-connecting-broglow). An acknowledged write is not electrical proof. |
 | Faint LED, or one color dark | Disconnect power; check polarity, GPIO, resistor, contacts and the shared GND. Use the [standalone test](#standalone-led-test-firmware); its logic readback cannot prove voltage, current or board damage. |
 | No local Codex sessions | Trust the BroGlow hooks in Codex `/hooks` and send a new prompt in a local task. If Codex was installed after BroGlow, run `broglow install` again ([Codex setup]({{ repo_url }}/blob/HEAD/site/guide/en/agents.md#codex-missing-hooks)). |

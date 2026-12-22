@@ -6,7 +6,7 @@
 //! reconnects without pairing again. Images come from the release layout next
 //! to the executable, or from `--firmware DIR`.
 
-use std::io::{IsTerminal, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -50,7 +50,7 @@ pub struct FlashArgs {
     /// to this executable).
     #[arg(long)]
     firmware: Option<PathBuf>,
-    /// Write even when the lamp already reports this version or runs unknown firmware.
+    /// Allow a downgrade, reinstall, or a board without recognized BroGlow firmware.
     #[arg(long)]
     force: bool,
     /// Flash without an interactive prompt.
@@ -176,12 +176,101 @@ pub fn run(args: FlashArgs) -> Result<()> {
     let outcome = update(
         args.port,
         args.firmware,
-        args.force,
+        if args.force {
+            FlashMode::Force
+        } else {
+            FlashMode::Update
+        },
         &mut confirm,
         &mut report,
     )?;
     println!("{outcome}");
     Ok(())
+}
+
+/// Compare both legacy X.Y.Z and date-based YYYY.MM.DD[.revision] numerically.
+fn firmware_number(version: &str) -> Option<[u32; 4]> {
+    let mut parts = version.split('.');
+    let mut numbers = [0; 4];
+    for (i, number) in numbers.iter_mut().enumerate() {
+        let Some(part) = parts.next() else {
+            return (i == 3).then_some(numbers);
+        };
+        if !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        *number = part.parse().ok()?;
+    }
+    parts.next().is_none().then_some(numbers)
+}
+
+pub enum FlashMode {
+    Update,
+    /// The GUI's "Flash new board" applies only to the same unrecognized port.
+    #[cfg(any(target_os = "macos", target_os = "windows", test))]
+    NewBoard(String),
+    /// Only the CLI's explicit --force can replace known, newer firmware.
+    Force,
+}
+
+impl FlashMode {
+    /// Only explicit CLI recovery may ignore foreign firmware output. Always
+    /// propagate transport errors, even in recovery mode.
+    fn before_write(
+        &self,
+        mut probe: impl FnMut() -> std::io::Result<InfoReply>,
+    ) -> Result<Option<LampInfo>> {
+        let reply = probe()?;
+        if matches!(self, Self::Force) && matches!(reply, InfoReply::Unrecognized) {
+            return Ok(None);
+        }
+        let info = reply.checked()?;
+        if matches!(self, Self::Update) && info.as_ref().is_some_and(|lamp| lamp.version.is_none())
+        {
+            // A dropped version line looks exactly like pre-1.2 firmware.
+            anyhow::ensure!(
+                probe()?.checked()? == info,
+                "Inconsistent legacy lamp INFO replies. Reconnect the lamp and retry."
+            );
+        }
+        Ok(info)
+    }
+
+    /// False means the installed version already matches. Refusals explain why.
+    fn should_write(&self, info: Option<&LampInfo>, target: &str) -> Result<bool> {
+        match self {
+            Self::Force => return Ok(true),
+            #[cfg(any(target_os = "macos", target_os = "windows", test))]
+            Self::NewBoard(_) => {
+                anyhow::ensure!(
+                    info.is_none(),
+                    "BroGlow now recognizes this lamp. Check its firmware again."
+                );
+                return Ok(true);
+            }
+            Self::Update => {}
+        }
+        let lamp = info.context(
+            "No BroGlow INFO reply over USB. Use --force only for a known board without BroGlow firmware.",
+        )?;
+        if lamp.version.as_deref() == Some(target) {
+            return Ok(false);
+        }
+        let next = firmware_number(target).with_context(|| {
+            format!("Cannot compare firmware version {target}. Use --force to override.")
+        })?;
+        let Some(current) = &lamp.version else {
+            return Ok(true); // Older BroGlow firmware replied with just its identity.
+        };
+        let installed = firmware_number(current).with_context(|| {
+            format!("Cannot compare firmware version {current}. Use --force to override.")
+        })?;
+        anyhow::ensure!(
+            installed <= next,
+            "The lamp runs firmware {current}, newer than {target}. Use --force only for an intentional downgrade."
+        );
+        Ok(installed < next)
+    }
 }
 
 /// Flash the bundled (or `dir`) images onto the single USB lamp (or `port`).
@@ -191,7 +280,7 @@ pub fn run(args: FlashArgs) -> Result<()> {
 pub fn update(
     port: Option<String>,
     dir: Option<PathBuf>,
-    force: bool,
+    mode: FlashMode,
     confirm: &mut dyn FnMut(&str, &str) -> Result<bool>,
     report: &mut dyn FnMut(usize, usize),
 ) -> Result<Outcome> {
@@ -203,21 +292,27 @@ pub fn update(
         Some(path) => path,
         None => usb_lamp_port()?,
     };
+    #[cfg(any(target_os = "macos", target_os = "windows", test))]
+    if let FlashMode::NewBoard(expected) = &mode {
+        anyhow::ensure!(
+            expected == &path,
+            "USB device changed. Check the board again."
+        );
+    }
     // Only USB mirroring holds the cable. Otherwise answer "up to date" from a
     // plain INFO first, so a Bluetooth lamp never disconnects for a check.
     let cfg = config::read_config();
     let cable_held = cfg.led_enabled && cfg.led_transport == config::LedTransport::Usb;
-    if !cable_held && !force {
+    if !cable_held && matches!(mode, FlashMode::Update) {
         let mut serial = open_lamp(&path)?;
-        let current = lamp_version(serial.as_mut())
-            .context("Use --force to flash a board without BroGlow firmware")?;
-        if current.as_deref() == Some(images.version.as_str()) {
+        let info = lamp_info(serial.as_mut())?.checked()?;
+        if !mode.should_write(info.as_ref(), &images.version)? {
             return Ok(Outcome::UpToDate(images.version));
         }
     }
     // Mirroring may hold the cable; pause it until the lamp is back.
     let resume = pause_mirroring()?;
-    let result = flash_lamp(&path, &images, force, confirm, report);
+    let result = flash_lamp(&path, &images, mode, confirm, report);
     if resume {
         config::update_config(|cfg| {
             cfg.led_enabled = true;
@@ -231,20 +326,20 @@ pub fn update(
 fn flash_lamp(
     path: &str,
     images: &Images,
-    force: bool,
+    mode: FlashMode,
     confirm: &mut dyn FnMut(&str, &str) -> Result<bool>,
     report: &mut dyn FnMut(usize, usize),
 ) -> Result<Outcome> {
     let mut serial = open_lamp(path)?;
-    let current = match lamp_version(serial.as_mut()) {
-        Ok(version) => version,
-        Err(_) if force => None,
-        Err(e) => return Err(e.context("Use --force to flash a lamp without BroGlow firmware")),
-    };
-    let current_label = current.as_deref().unwrap_or("unknown");
-    if current.as_deref() == Some(images.version.as_str()) && !force {
+    // Recheck after pausing mirroring. The tray's probe may be stale.
+    let info = mode.before_write(|| lamp_info(serial.as_mut()))?;
+    if !mode.should_write(info.as_ref(), &images.version)? {
         return Ok(Outcome::UpToDate(images.version.clone()));
     }
+    let current_label = info
+        .as_ref()
+        .and_then(|lamp| lamp.version.as_deref())
+        .unwrap_or("unknown");
     if !confirm(current_label, &images.version)? {
         return Ok(Outcome::Cancelled);
     }
@@ -253,9 +348,16 @@ fn flash_lamp(
     // The lamp re-enumerates after the reset; then it must report the new version.
     let deadline = Instant::now() + Duration::from_secs(20);
     let flashed = loop {
-        match open_lamp(path).and_then(|mut serial| lamp_version(serial.as_mut())) {
-            Ok(Some(version)) => break version,
-            Ok(None) => bail!("Flashed, but the lamp reports no firmware version"),
+        match open_lamp(path).and_then(|mut serial| {
+            lamp_info(serial.as_mut())?
+                .checked()?
+                .context("No BroGlow INFO reply")
+        }) {
+            Ok(lamp) => {
+                break lamp
+                    .version
+                    .context("Flashed, but the lamp reports no firmware version")?
+            }
             Err(e) if Instant::now() >= deadline => {
                 return Err(e.context("The flashed lamp did not answer INFO within 20 seconds"))
             }
@@ -341,68 +443,104 @@ pub struct LampInfo {
 /// Ask the single USB lamp once, without retries or pausing anything; the tray
 /// does this in the background so Lamp details can name the lamp and its version.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-pub fn probe(path: &str) -> Result<LampInfo> {
-    lamp_info(open_lamp_within(path, Duration::ZERO)?.as_mut())
+pub fn probe(path: &str) -> Result<Option<LampInfo>> {
+    lamp_info(open_lamp_within(path, Duration::ZERO)?.as_mut())?.checked()
 }
 
-pub fn lamp_version(port: &mut dyn SerialPort) -> Result<Option<String>> {
-    Ok(lamp_info(port)?.version)
+enum InfoReply {
+    Silent,
+    Unrecognized,
+    Lamp(LampInfo),
 }
 
-/// INFO over USB: the pair line proves BroGlow firmware; a `version` line
-/// follows from firmware 1.2.0 on. An error means no BroGlow reply at all.
-pub fn lamp_info(port: &mut dyn SerialPort) -> Result<LampInfo> {
+impl InfoReply {
+    // Only a completed, silent probe can enable Flash new board.
+    fn checked(self) -> Result<Option<LampInfo>> {
+        match self {
+            Self::Silent => Ok(None),
+            Self::Unrecognized => bail!("Unexpected or incomplete USB INFO reply. Check the board and cable before retrying."),
+            Self::Lamp(lamp) => Ok(Some(lamp)),
+        }
+    }
+}
+
+fn lamp_info(port: &mut dyn SerialPort) -> std::io::Result<InfoReply> {
     port.write_all(b"INFO\n")?;
     port.flush()?;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    read_lamp_info(port, Duration::from_secs(5))
+}
+
+fn read_lamp_info(mut port: impl Read, timeout: Duration) -> std::io::Result<InfoReply> {
+    let deadline = Instant::now() + timeout;
     let mut paired: Option<(String, Instant)> = None;
     let mut line = Vec::new();
+    let mut received = false;
+    let mut boot_version = false;
     while Instant::now() < deadline {
         let mut byte = [0];
         match port.read(&mut byte) {
             Ok(1) if byte[0] == b'\n' => {
-                if let Some((identity, _)) = &paired {
-                    if line.starts_with(b"version=") {
-                        let version = std::str::from_utf8(&line[8..])?.trim_end_matches('\r');
-                        return Ok(LampInfo {
-                            identity: identity.clone(),
-                            version: Some(version.to_string()),
-                        });
-                    }
-                } else if let Some(rest) = line.strip_prefix(b"broglow_pair identity=") {
-                    let identity = std::str::from_utf8(rest)?
-                        .split(' ')
-                        .next()
-                        .unwrap_or_default()
-                        .to_string();
-                    anyhow::ensure!(
-                        identity.len() == 12 && identity.bytes().all(|b| b.is_ascii_hexdigit()),
-                        "Unexpected BroGlow identity in the INFO reply"
-                    );
-                    paired = Some((identity, Instant::now()));
+                received = true;
+                if let Some((identity, _)) = paired {
+                    // INFO prints contiguous lines. Never discard an unexpected
+                    // second line and then treat the reply as versionless.
+                    let Some(version) = line
+                        .strip_prefix(b"version=")
+                        .and_then(|v| std::str::from_utf8(v).ok())
+                        .map(|v| v.trim_end_matches('\r'))
+                        .filter(|v| !v.is_empty() && !v.chars().any(char::is_control))
+                    else {
+                        return Ok(InfoReply::Unrecognized);
+                    };
+                    return Ok(InfoReply::Lamp(LampInfo {
+                        identity,
+                        version: Some(version.to_owned()),
+                    }));
+                }
+                if line.starts_with(b"broglow_pair") {
+                    let Some(identity) = std::str::from_utf8(&line)
+                        .ok()
+                        .and_then(|s| crate::ble::usb_pair_identity(s).ok())
+                    else {
+                        return Ok(InfoReply::Unrecognized);
+                    };
+                    paired = Some((identity.to_owned(), Instant::now()));
+                } else if line.starts_with(b"version=") {
+                    boot_version = true;
                 }
                 line.clear();
             }
             Ok(1) => {
-                anyhow::ensure!(line.len() < 256, "Unexpected oversized USB reply");
+                if line.len() >= 256 {
+                    return Ok(InfoReply::Unrecognized);
+                }
                 line.push(byte[0]);
             }
             Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {}
-            Err(e) => return Err(e.into()),
-            Ok(0) => bail!("USB serial connection closed before the firmware reply"),
+            Err(e) => return Err(e),
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "USB serial connection closed before the firmware reply",
+                ))
+            }
             _ => {}
         }
         // Older firmware answers INFO with the pair line only.
         if let Some((identity, at)) = &paired {
-            if at.elapsed() > Duration::from_millis(500) {
-                return Ok(LampInfo {
+            if at.elapsed() > Duration::from_millis(500) && line.is_empty() && !boot_version {
+                return Ok(InfoReply::Lamp(LampInfo {
                     identity: identity.clone(),
                     version: None,
-                });
+                }));
             }
         }
     }
-    bail!("No BroGlow INFO reply over USB; the lamp runs no BroGlow firmware or another program holds the port")
+    Ok(if received || !line.is_empty() {
+        InfoReply::Unrecognized
+    } else {
+        InfoReply::Silent
+    })
 }
 
 /// Progress as bytes written over the whole image set.
@@ -518,6 +656,183 @@ fn prompt() -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn lamp(version: Option<&str>) -> LampInfo {
+        LampInfo {
+            identity: "001122334455".into(),
+            version: version.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn ordinary_flash_only_installs_newer_firmware() {
+        let update = |current, target| FlashMode::Update.should_write(Some(&lamp(current)), target);
+        for (older, newer) in [
+            ("1.9.9", "1.10.0"),
+            ("1.2.0", "2026.10.27"),
+            ("2026.10.27", "2026.12.22"),
+            ("2026.12.22", "2026.12.22.1"),
+            ("2026.12.22.2", "2026.12.22.10"),
+        ] {
+            assert!(update(Some(older), newer).unwrap());
+            assert!(!update(Some(newer), newer).unwrap());
+            assert!(update(Some(newer), older)
+                .unwrap_err()
+                .to_string()
+                .contains("newer"));
+        }
+        assert!(!update(Some("2026.12.22.0"), "2026.12.22").unwrap());
+        assert!(update(None, "2026.12.22").unwrap());
+        for invalid in [
+            "preview",
+            "+1.2.3",
+            "1.2",
+            "1.2.3.",
+            "1.2.3.4.5",
+            "1.2.4294967296",
+        ] {
+            assert!(update(Some(invalid), "2026.12.22").is_err());
+            assert!(update(Some("1.2.0"), invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn flash_new_board_is_not_a_downgrade_override() {
+        let target = "2026.10.27";
+        let new_board = FlashMode::NewBoard("test-port".into());
+        assert!(FlashMode::Update.should_write(None, target).is_err());
+        assert!(new_board.should_write(None, target).unwrap());
+        for version in [
+            None,
+            Some("1.2.0"),
+            Some(target),
+            Some("2026.12.22"),
+            Some("preview"),
+        ] {
+            let reply = lamp(version);
+            assert!(new_board.should_write(Some(&reply), target).is_err());
+            assert!(FlashMode::Force.should_write(Some(&reply), target).unwrap());
+        }
+    }
+
+    struct Silent;
+    impl Read for Silent {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            std::thread::sleep(Duration::from_millis(1));
+            Err(std::io::ErrorKind::TimedOut.into())
+        }
+    }
+
+    const PAIR: &str =
+        "broglow_pair identity=001122334455 service=7d2ea28a-f7bd-485a-bd9d-92ad6ecfe93e\r\n";
+
+    fn checked_reply(port: impl Read, timeout: Duration) -> Result<Option<LampInfo>> {
+        read_lamp_info(port, timeout)?.checked()
+    }
+
+    #[test]
+    fn only_cli_force_recovers_foreign_output_and_never_ignores_io_errors() {
+        for line in ["version: 1.0\n", &"x".repeat(257), "unrelated firmware\n"] {
+            let probe = || read_lamp_info(line.as_bytes().chain(Silent), Duration::from_millis(50));
+            assert!(FlashMode::Update.before_write(probe).is_err());
+            assert!(FlashMode::NewBoard("test".into())
+                .before_write(probe)
+                .is_err());
+            let info = FlashMode::Force.before_write(probe).unwrap();
+            assert_eq!(info, None);
+            assert!(FlashMode::Force
+                .should_write(info.as_ref(), "2026.12.23")
+                .unwrap());
+        }
+        assert!(FlashMode::Force
+            .before_write(|| read_lamp_info(&b""[..], Duration::from_secs(1)))
+            .is_err());
+        assert!(FlashMode::Force
+            .before_write(|| Err(std::io::ErrorKind::BrokenPipe.into()))
+            .is_err());
+        let current = lamp(Some("2027.01.01"));
+        assert_eq!(
+            FlashMode::Force
+                .before_write(|| Ok(InfoReply::Lamp(current.clone())))
+                .unwrap(),
+            Some(current)
+        );
+    }
+
+    #[test]
+    fn legacy_update_requires_two_matching_identity_only_replies() {
+        let legacy = || InfoReply::Lamp(lamp(None));
+        let verify = |second| {
+            let mut replies = [legacy(), second].into_iter();
+            let result = FlashMode::Update.before_write(|| Ok(replies.next().unwrap()));
+            assert_eq!(replies.len(), 0);
+            result
+        };
+        assert_eq!(verify(legacy()).unwrap(), Some(lamp(None)));
+        assert!(verify(InfoReply::Lamp(lamp(Some("2027.01.01")))).is_err());
+        assert!(verify(InfoReply::Lamp(LampInfo {
+            identity: "112233445566".into(),
+            version: None
+        }))
+        .is_err());
+        assert!(verify(InfoReply::Silent).is_err());
+        assert!(verify(InfoReply::Unrecognized).is_err());
+    }
+
+    #[test]
+    fn damaged_version_is_not_a_legacy_lamp() {
+        for line in ["ersion=2027.01.01\n", "v\n", "\n", PAIR] {
+            let reply = format!("{PAIR}{line}");
+            assert!(
+                checked_reply(reply.as_bytes().chain(Silent), Duration::from_secs(1)).is_err(),
+                "{line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn truncated_identity_is_not_silence() {
+        for line in [
+            "broglow_pai\n",
+            "bro",
+            "roglow_pair identity=001122334455\n",
+        ] {
+            assert!(
+                checked_reply(line.as_bytes().chain(Silent), Duration::from_millis(50)).is_err(),
+                "{line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn info_distinguishes_silence_from_a_bad_or_interrupted_reply() {
+        let pair = PAIR;
+        let read =
+            |text: &str| checked_reply(text.as_bytes().chain(Silent), Duration::from_secs(2));
+        assert_eq!(
+            read(&format!("version=boot\n{pair}version=2026.12.22\r\n")).unwrap(),
+            Some(lamp(Some("2026.12.22")))
+        );
+        assert_eq!(read(pair).unwrap(), Some(lamp(None)));
+        assert_eq!(
+            checked_reply(Silent, Duration::from_millis(10)).unwrap(),
+            None
+        );
+        assert!(
+            checked_reply(pair.as_bytes(), Duration::from_secs(1)).is_err(),
+            "EOF"
+        );
+        assert!(read(&pair.replace("001122334455", "invalid")).is_err());
+        assert!(read(&pair.replace("7d2ea28a", "7d2ea28b")).is_err());
+        assert!(read(&format!("{pair}version=\n")).is_err());
+        assert!(read(&format!("{pair}version\n")).is_err());
+        assert!(read(&"x".repeat(257)).is_err());
+        for partial in ["broglow_pair identity=0011", "version=2026.12.22\n"] {
+            assert!(
+                checked_reply(partial.as_bytes().chain(Silent), Duration::from_millis(50)).is_err()
+            );
+        }
+    }
 
     fn write_images(dir: &Path, version: &str) {
         for (_, name, _) in IMAGES {
