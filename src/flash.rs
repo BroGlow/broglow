@@ -22,6 +22,8 @@ use crate::config;
 const ESPRESSIF_VID: u16 = 0x303a;
 /// Native USB Serial/JTAG of the ESP32-C3 SuperMini.
 const USB_JTAG_PID: u16 = 0x1001;
+const NO_LAMP_REPLY: &str =
+    "No BroGlow INFO reply over USB. Use --force only for a known board without BroGlow firmware.";
 
 /// The application image; the only one carrying a version line.
 const FIRMWARE_IMAGE: &str = "firmware.bin";
@@ -188,7 +190,7 @@ pub fn run(args: FlashArgs) -> Result<()> {
     Ok(())
 }
 
-/// Compare both legacy X.Y.Z and date-based YYYY.MM.DD[.revision] numerically.
+/// Compare both legacy 1.X.Y and date-based YYYY.MM.DD[.revision] numerically.
 fn firmware_number(version: &str) -> Option<[u32; 4]> {
     let mut parts = version.split('.');
     let (a, b, c) = (parts.next()?, parts.next()?, parts.next()?);
@@ -207,13 +209,18 @@ fn firmware_number(version: &str) -> Option<[u32; 4]> {
     ];
     // A truncated year must not look like a legacy release. All pre-date
     // releases used 1.x.y. Date fields are fixed width, including leading zeros.
-    if a.len() >= 3 {
+    if a == "1" {
+        if rev.is_some()
+            || (b.len() > 1 && b.starts_with('0'))
+            || (c.len() > 1 && c.starts_with('0'))
+        {
+            return None;
+        }
+    } else {
         if a.len() != 4 || b.len() != 2 || c.len() != 2 || values[0] < 1000 {
             return None;
         }
         chrono::NaiveDate::from_ymd_opt(values[0] as i32, values[1], values[2])?;
-    } else if rev.is_some() {
-        return None;
     }
     Some(values)
 }
@@ -235,6 +242,7 @@ impl FlashMode {
     /// propagate transport errors, even in recovery mode.
     fn before_write(
         &self,
+        preflight: Option<LampInfo>,
         mut probe: impl FnMut() -> std::io::Result<InfoReply>,
     ) -> Result<Option<LampInfo>> {
         let reply = probe()?;
@@ -242,12 +250,16 @@ impl FlashMode {
             return Ok(None);
         }
         let info = reply.checked()?;
-        if !matches!(self, Self::Force) && info.as_ref().is_some_and(|lamp| lamp.version.is_none())
-        {
-            // A dropped version line looks exactly like pre-1.2 firmware.
+        // UpdateLamp compares the tray's earlier probe in should_write. For
+        // CLI and Check and update, get both replies on this open port.
+        if matches!(self, Self::Update) && info.is_some() {
+            let other = match preflight {
+                Some(lamp) => Some(lamp),
+                None => probe()?.checked()?,
+            };
             anyhow::ensure!(
-                probe()?.checked()? == info,
-                "Inconsistent legacy lamp INFO replies. Reconnect the lamp and retry."
+                other == info,
+                "Inconsistent lamp INFO replies. Reconnect the lamp and retry."
             );
         }
         Ok(info)
@@ -272,9 +284,7 @@ impl FlashMode {
             }
             Self::Update => {}
         }
-        let lamp = info.context(
-            "No BroGlow INFO reply over USB. Use --force only for a known board without BroGlow firmware.",
-        )?;
+        let lamp = info.context(NO_LAMP_REPLY)?;
         if lamp.version.as_deref() == Some(target) {
             return Ok(false);
         }
@@ -325,19 +335,19 @@ pub fn update(
     // plain INFO first, so a Bluetooth lamp never disconnects for a check.
     let cfg = config::read_config();
     let cable_held = cfg.led_enabled && cfg.led_transport == config::LedTransport::Usb;
-    let serial = if !cable_held && matches!(mode, FlashMode::Update) {
+    let preflight = if !cable_held && matches!(mode, FlashMode::Update) {
         let mut serial = open_lamp(&path)?;
-        let info = lamp_info(&mut serial)?.checked()?;
-        if !mode.should_write(info.as_ref(), &images.version)? {
+        let info = lamp_info(&mut serial)?.checked()?.context(NO_LAMP_REPLY)?;
+        if !mode.should_write(Some(&info), &images.version)? {
             return Ok(Outcome::UpToDate(images.version));
         }
-        Some(serial)
+        Some((serial, info))
     } else {
         None
     };
     // Mirroring may hold the cable; pause it until the lamp is back.
     let resume = pause_mirroring()?;
-    let result = flash_lamp(&path, serial, &images, mode, confirm, report);
+    let result = flash_lamp(&path, preflight, &images, mode, confirm, report);
     if resume {
         config::update_config(|cfg| {
             cfg.led_enabled = true;
@@ -350,18 +360,18 @@ pub fn update(
 
 fn flash_lamp(
     path: &str,
-    serial: Option<Port>,
+    preflight: Option<(Port, LampInfo)>,
     images: &Images,
     mode: FlashMode,
     confirm: &mut dyn FnMut(&str, &str) -> Result<bool>,
     report: &mut dyn FnMut(usize, usize),
 ) -> Result<Outcome> {
-    let mut serial = match serial {
-        Some(serial) => serial,
-        None => open_lamp(path)?,
+    let (mut serial, previous) = match preflight {
+        Some((serial, info)) => (serial, Some(info)),
+        None => (open_lamp(path)?, None),
     };
     // Recheck after pausing mirroring. The tray's probe may be stale.
-    let info = mode.before_write(|| lamp_info(&mut serial))?;
+    let info = mode.before_write(previous, || lamp_info(&mut serial))?;
     if !mode.should_write(info.as_ref(), &images.version)? {
         return Ok(Outcome::UpToDate(images.version.clone()));
     }
@@ -500,7 +510,7 @@ impl InfoReply {
     }
 }
 
-fn lamp_info(port: &mut dyn SerialPort) -> std::io::Result<InfoReply> {
+fn lamp_info(port: &mut (impl Read + Write)) -> std::io::Result<InfoReply> {
     port.write_all(b"INFO\n")?;
     port.flush()?;
     read_lamp_info(port, Duration::from_secs(5))
@@ -720,22 +730,11 @@ mod tests {
         }
         assert!(!update(Some("2026.12.22.0"), "2026.12.22").unwrap());
         assert!(update(None, "2026.12.22").unwrap());
-        for invalid in [
-            "preview",
-            "+1.2.3",
-            "1.2",
-            "1.2.3.",
-            "1.2.3.4.5",
-            "1.2.4294967296",
-            "2026.12.0",
-            "2026.1.23",
-            "202.12.30",
-            "2026.02.29",
-            "2026.13.01",
-            "2026.04.31",
-        ] {
-            assert!(update(Some(invalid), "2026.12.22").is_err());
-            assert!(update(Some("1.2.0"), invalid).is_err());
+        let invalid: Vec<&str> =
+            serde_json::from_str(include_str!("../tests/invalid-firmware-versions.json")).unwrap();
+        for version in invalid {
+            assert!(update(Some(version), "2026.12.22").is_err(), "{version}");
+            assert!(update(Some("1.2.0"), version).is_err(), "{version}");
         }
     }
 
@@ -790,29 +789,94 @@ mod tests {
     fn only_cli_force_recovers_foreign_output_and_never_ignores_io_errors() {
         for line in ["version: 1.0\n", &"x".repeat(257), "unrelated firmware\n"] {
             let probe = || read_lamp_info(line.as_bytes().chain(Silent), Duration::from_millis(50));
-            assert!(FlashMode::Update.before_write(probe).is_err());
+            assert!(FlashMode::Update.before_write(None, probe).is_err());
             assert!(FlashMode::NewBoard("test".into())
-                .before_write(probe)
+                .before_write(None, probe)
                 .is_err());
-            let info = FlashMode::Force.before_write(probe).unwrap();
+            let info = FlashMode::Force.before_write(None, probe).unwrap();
             assert_eq!(info, None);
             assert!(FlashMode::Force
                 .should_write(info.as_ref(), "2026.12.23")
                 .unwrap());
         }
         assert!(FlashMode::Force
-            .before_write(|| read_lamp_info(&b""[..], Duration::from_secs(1)))
+            .before_write(None, || read_lamp_info(&b""[..], Duration::from_secs(1)))
             .is_err());
         assert!(FlashMode::Force
-            .before_write(|| Err(std::io::ErrorKind::BrokenPipe.into()))
+            .before_write(None, || Err(std::io::ErrorKind::BrokenPipe.into()))
             .is_err());
         let current = lamp(Some("2027.01.01"));
         assert_eq!(
             FlashMode::Force
-                .before_write(|| Ok(InfoReply::Lamp(current.clone())))
+                .before_write(None, || Ok(InfoReply::Lamp(current.clone())))
                 .unwrap(),
             Some(current)
         );
+    }
+
+    #[test]
+    fn usb_exchange_checks_the_preflight_against_the_fresh_reply() {
+        struct Usb<'a> {
+            replies: std::array::IntoIter<&'a [u8], 2>,
+            pending: &'a [u8],
+        }
+        impl Write for Usb<'_> {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                assert_eq!(data, b"INFO\n");
+                assert!(self.pending.is_empty());
+                self.pending = self.replies.next().expect("unexpected extra INFO");
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Read for Usb<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.pending.read(buf)
+            }
+        }
+        let old = format!("{PAIR}version=2026.10.27\r\n");
+        let check = |second: &str| -> Result<bool> {
+            let mut port = Usb {
+                replies: [old.as_bytes(), second.as_bytes()].into_iter(),
+                pending: &[],
+            };
+            let prior = lamp_info(&mut port)?.checked()?;
+            let info = FlashMode::Update.before_write(prior, || lamp_info(&mut port))?;
+            assert_eq!(port.replies.len(), 0);
+            FlashMode::Update.should_write(info.as_ref(), "2026.12.23.1")
+        };
+        assert!(check(&old).unwrap());
+        assert!(check(&old.replace("001122334455", "112233445566")).is_err());
+        assert!(check(&old.replace("10.27", "12.22")).is_err());
+        assert!(check(&old.replace("version=", "ersion=")).is_err());
+        assert!(check(PAIR).is_err()); // Cable closed mid-reply.
+    }
+
+    #[test]
+    fn versioned_update_requires_two_matching_replies() {
+        let first = lamp(Some("2026.10.27"));
+        let verify = |second| {
+            let mut replies = [InfoReply::Lamp(first.clone()), second].into_iter();
+            let result = FlashMode::Update.before_write(None, || Ok(replies.next().unwrap()));
+            assert_eq!(replies.len(), 0);
+            result
+        };
+        assert_eq!(
+            verify(InfoReply::Lamp(first.clone())).unwrap(),
+            Some(first.clone())
+        );
+        assert!(verify(InfoReply::Lamp(LampInfo {
+            identity: "112233445566".into(),
+            ..first.clone()
+        }))
+        .is_err());
+        for version in [None, Some("2026.12.22"), Some("2027.01.01")] {
+            assert!(verify(InfoReply::Lamp(lamp(version))).is_err());
+        }
+        assert!(verify(InfoReply::Silent).is_err());
+        assert!(verify(InfoReply::Unrecognized).is_err());
     }
 
     #[test]
@@ -820,7 +884,7 @@ mod tests {
         let legacy = || InfoReply::Lamp(lamp(None));
         let verify = |second| {
             let mut replies = [legacy(), second].into_iter();
-            let result = FlashMode::Update.before_write(|| Ok(replies.next().unwrap()));
+            let result = FlashMode::Update.before_write(None, || Ok(replies.next().unwrap()));
             assert_eq!(replies.len(), 0);
             result
         };

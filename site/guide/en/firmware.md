@@ -157,6 +157,8 @@ The `version` line is the firmware's own version from
 `firmware/esp32-c3-supermini/VERSION`: the date of its last change, independent of
 the app's version. The same line is printed at boot. BroGlow compares each
 number in `YYYY.MM.DD` and the optional same-day revision (`.1`, `.2`, …).
+Before date-based versions, the firmware used `1.x.y` without leading zeros.
+Other formats, including shortened dates such as `27.01.01`, block ordinary updates.
 It offers the bundled firmware only for older lamps, including early BroGlow
 boards that return a valid identity without a version. See
 [USB firmware updates](hardware.md#flash-prebuilt-c3-firmware).
@@ -236,7 +238,10 @@ old handles and reconnects only that lamp.
 
 After reading the firmware version and writing brightness, status and name, the
 app can confirm schema 1. It checks the primary BroGlow service against all five
-UUIDs, their exact properties and the absence of descriptors. The lamp requires
+UUIDs and their exact properties and rejects any reported descriptors.
+On macOS, btleplug 0.13.1 can also return an empty list after a descriptor
+discovery error. The app cannot distinguish that result from a successful
+check that found no descriptors. The lamp requires
 a verified bond and valid writes to all three control characteristics on this
 connection. An encrypted read returns `[0x3f, 1, nonce]` with eight fresh random
 bytes. The app writes `[0x21, 1, nonce]` with response. The lamp accepts a single

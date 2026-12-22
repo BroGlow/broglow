@@ -1695,7 +1695,7 @@ mod mac {
         poll_interval: impl Fn() -> Duration,
     ) -> Result<()> {
         let mut last = None;
-        let mut written = Instant::now();
+        let mut started = Instant::now();
         while keep() {
             // Register before reading so a concurrent slider event wakes every
             // lamp, including events arriving during an acknowledged write.
@@ -1703,14 +1703,16 @@ mod mac {
             tokio::pin!(changed);
             changed.as_mut().enable();
             let current = read();
-            if due(last.as_ref(), &current, written.elapsed()) {
+            if due(last.as_ref(), &current, started.elapsed()) {
+                // The optional schema exchange follows the first status. Its
+                // latency must count toward the next heartbeat interval.
+                started = Instant::now();
                 write(current.clone(), last.is_none()).await?;
                 last = Some(current);
-                written = Instant::now();
             }
             tokio::select! {
                 _ = &mut changed => {},
-                _ = sleep(poll_interval()) => {},
+                _ = sleep(poll_interval().min(HEARTBEAT.saturating_sub(started.elapsed()))) => {},
             }
         }
         Ok(())
@@ -2862,7 +2864,13 @@ mod mac {
                             if writes.borrow().len() == 2 {
                                 active.set(false);
                             }
-                            async { Ok(()) }
+                            async move {
+                                if first {
+                                    // Model the optional schema exchange timing out.
+                                    sleep(Duration::from_millis(750)).await;
+                                }
+                                Ok(())
+                            }
                         },
                         || b'G',
                         &keep,
@@ -2884,6 +2892,7 @@ mod mac {
                 assert!(writes[0].2 < HEARTBEAT);
                 assert_eq!((writes[1].0, writes[1].1), (b'G', false));
                 assert!(writes[1].2 >= HEARTBEAT);
+                assert!(writes[1].2 < HEARTBEAT + 2 * POLL, "{writes:?}");
             });
         }
 

@@ -100,27 +100,29 @@ window.__configActionResult = error => {
 };
 let lampSetupPending = false, lampSetupError = '', lampSetupMessage = '';
 let firmwarePending = false, firmwareError = '', firmwareMessage = '', firmwareProgress = 0;
-let firmwarePress = null;
-function rememberFirmwarePress(target) {
-  firmwarePress = target.dataset?.cmd === 'update_firmware'
-    ? { id: target.id, probe: state.lamp?.usb_lamp?.probe_id } : null;
+let firmwarePointer = null, firmwareKey = null;
+function firmwarePress(target, pointerId) {
+  return target.dataset?.cmd === 'update_firmware'
+    ? { id: target.id, probe: state.lamp?.usb_lamp?.probe_id, pointerId } : null;
 }
 function addLampBusy() { return lampSetupPending || state.lamp?.setup_busy === true; }
 function firmwareBusy() { return firmwarePending || state.lamp?.firmware?.busy === true; }
 // Both own the USB cable; every lamp control waits for either.
 function lampSetupBusy() { return addLampBusy() || firmwareBusy(); }
-// Match flash.rs: older releases used X.Y.Z, then YYYY.MM.DD[.revision].
+// Match flash.rs: older releases used 1.X.Y, then YYYY.MM.DD[.revision].
 function firmwareOrder(current, bundled) {
   const parts = version => {
     if (typeof version !== 'string' || !/^\d+\.\d+\.\d+(?:\.\d+)?$/.test(version)) return null;
     const fields = version.split('.');
     const numbers = fields.map(Number);
-    if (fields[0].length >= 3) {
+    if (fields[0] === '1') {
+      if (fields.length !== 3 || fields.some(field => /^0\d/.test(field))) return null;
+    } else {
       const [year, month, day] = numbers;
       if (fields[0].length !== 4 || year < 1000 || fields[1].length !== 2 || fields[2].length !== 2) return null;
       const date = new Date(Date.UTC(year, month - 1, day));
       if (date.getUTCFullYear() !== year || date.getUTCMonth() + 1 !== month || date.getUTCDate() !== day) return null;
-    } else if (fields.length !== 3) return null;
+    }
     return numbers.every(n => n <= 0xffffffff) ? numbers : null;
   };
   const target = parts(bundled);
@@ -811,7 +813,7 @@ document.addEventListener('input', ev => {
   }
 });
 document.addEventListener('pointerdown', ev => {
-  rememberFirmwarePress(ev.target);
+  if (ev.isPrimary !== false && ev.button === 0) firmwarePointer = firmwarePress(ev.target, ev.pointerId);
   if (view === 'sessions' && ev.target.closest?.('[data-cmd]') &&
       (ev.button === undefined || ev.button === 0)) sessionPointer = ev.pointerId;
   if (!isBrightnessSlider(ev.target) || !canEditBrightness(ev.target) || (ev.button !== undefined && ev.button !== 0)) return;
@@ -822,6 +824,7 @@ document.addEventListener('pointerdown', ev => {
 });
 for (const event of ['pointerup', 'pointercancel']) {
   document.addEventListener(event, ev => {
+    if (event === 'pointercancel' && firmwarePointer?.pointerId === ev.pointerId) firmwarePointer = null;
     if (previewPointer !== null && ev.pointerId === previewPointer) stopBrightnessPreview();
     if (sessionPointer !== null && ev.pointerId === sessionPointer) {
       // pointerup runs before click; apply the latest state after both events.
@@ -829,7 +832,11 @@ for (const event of ['pointerup', 'pointercancel']) {
     }
   });
 }
-window.addEventListener('blur', () => { stopBrightnessPreview(); releaseSessionPointer(); });
+window.addEventListener('blur', () => {
+  firmwarePointer = firmwareKey = null;
+  stopBrightnessPreview();
+  releaseSessionPointer();
+});
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) { stopBrightnessPreview(); releaseSessionPointer(); }
 });
@@ -897,8 +904,6 @@ document.addEventListener('focusout', ev => {
 });
 
 document.addEventListener('click', ev => {
-  const press = firmwarePress;
-  firmwarePress = null;
   const local = ev.target.closest('[data-local]');
   if (local) {
     if (view === 'lamp') stopBrightnessPreview();
@@ -918,6 +923,16 @@ document.addEventListener('click', ev => {
   }
   if (lampSetupBusy() && ['add_lamp', 'forget_lamp', 'rename_lamp', 'identify_lamp', 'set_led', 'update_firmware'].includes(msg.cmd)) return;
   if (msg.cmd === 'update_firmware') {
+    // Pointer clicks need their own original press. A keyboard or accessibility
+    // activation has zero detail and may arrive without any pointer events.
+    const pointer = ev.detail > 0;
+    const press = pointer ? firmwarePointer : firmwareKey;
+    if (pointer) {
+      if (!press || (ev.pointerId !== undefined && press.pointerId !== ev.pointerId)) return;
+      firmwarePointer = null;
+    } else {
+      firmwareKey = null;
+    }
     const newBoard = btn.id === 'lampflashnew';
     if (!canUpdateFirmware() || newBoard !== (state.lamp.usb_lamp?.broglow === false)) return;
     const probe = state.lamp.usb_lamp?.probe_id;
@@ -976,7 +991,13 @@ document.addEventListener('click', ev => {
   post(msg);
 });
 document.addEventListener('keydown', ev => {
-  if (!ev.repeat && (ev.key === ' ' || ev.key === 'Enter')) rememberFirmwarePress(ev.target);
+  if (ev.key === ' ' || ev.key === 'Enter') {
+    if (ev.repeat && ev.target.dataset?.cmd === 'update_firmware') {
+      ev.preventDefault();
+      return;
+    }
+    if (!ev.repeat) firmwareKey = firmwarePress(ev.target);
+  }
   if (ev.key === 'Enter' && !ev.isComposing && ev.target.id?.startsWith('lampname-')) {
     ev.preventDefault();
     document.getElementById(ev.target.id.replace('lampname-', 'lampsave-'))?.click();

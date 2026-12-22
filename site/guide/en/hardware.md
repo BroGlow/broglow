@@ -236,8 +236,7 @@ Open **Lamps → Firmware** in the menu-bar app to see the versions reported ove
 Bluetooth. Connect one lamp with a USB data cable to install firmware.
 
 - **Update to …** appears for older firmware, including early BroGlow versions
-  that report only a lamp ID. BroGlow checks an ID-only reply twice before writing.
-  A lamp running the same or a newer version is left alone.
+  that report only a lamp ID. A lamp running the same or a newer version is left alone.
 - If the USB check changes while you press the button, check the lamp again
   and click once more. BroGlow verifies the selected lamp's ID and version
   before writing.
@@ -256,7 +255,10 @@ broglow flash
 ```
 
 It finds the single ESP32 USB device, reads the current firmware version with
-`INFO`, shows the change and asks before writing. It checks for an ESP32-C3 with
+`INFO`, shows the change and asks before writing. In both the app and the CLI,
+ordinary updates require two matching replies with the same lamp ID and version.
+Early lamps must report the same ID twice without a version. If the replies
+differ, reconnect the lamp and check again. BroGlow checks for an ESP32-C3 with
 4 MB flash, writes the four images at their offsets without touching NVS (Bluetooth
 bonds and the lamp name survive), resets the board and requires the new version in
 its `INFO` reply. Lamp control is paused during the write and restored afterwards.

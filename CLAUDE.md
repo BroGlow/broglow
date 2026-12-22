@@ -155,8 +155,10 @@ grant or board operation: record those acceptance checks separately.
   The popover's Lamp details carry a Firmware section (`renderFirmware` in
   popover.js): the BLE worker reads each lamp's version characteristic once per
   connection into `DeviceStatus.firmware`. The popover compares numeric versions,
-  including same-day revisions. `flash::update` rechecks INFO on the tray worker
-  before writing and confirms an identity-only reply twice for legacy updates.
+  including same-day revisions. Ordinary writes require two matching INFO replies
+  with the same identity and version, or the same identity alone for early lamps.
+  The tray's selected probe counts as the first reply. The CLI keeps the checked
+  port open through confirmation and hands it to espflash.
   Only CLI `--force` allows downgrades or unrecognized output. The popover's
   `force` comes from a separate **Flash new board** button for a silent USB
   device. USB I/O errors always stop flashing. The tray reports progress through
