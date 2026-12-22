@@ -1440,6 +1440,7 @@ mod mac {
     async fn with_current_services<D: Future<Output = Result<()>>>(
         id: PeripheralId,
         events: impl futures_util::Stream<Item = CentralEvent> + Unpin,
+        keep: &impl Fn() -> bool,
         discover: impl Fn() -> D,
         session: impl Future<Output = Result<()>>,
     ) -> Result<()> {
@@ -1448,14 +1449,26 @@ mod mac {
                 matches!(event, CentralEvent::DeviceServicesModified(peer) if *peer == id),
             )
         });
-        // Let any in-flight discovery finish before starting one more. A change
-        // during connection setup can invalidate the first set of handles.
-        discover().await?;
-        match changes.next().now_or_never() {
-            Some(Some(_)) => discover().await?,
-            Some(None) => bail!("Bluetooth event stream stopped"),
-            None => {}
-        }
+        // An invalidation can also fail a pending descriptor callback. The
+        // central event travels separately, so allow it one poll on error.
+        // One deadline covers both attempts. Never retry a cancelled future.
+        wait(
+            async {
+                let first = discover().await;
+                let change = if first.is_err() {
+                    timeout(POLL, changes.next()).await.ok()
+                } else {
+                    changes.next().now_or_never()
+                };
+                match change {
+                    Some(Some(_)) => discover().await,
+                    Some(None) => bail!("Bluetooth event stream stopped"),
+                    None => first,
+                }
+            },
+            keep,
+        )
+        .await?;
         // btleplug clears its service map on invalidation. Do not write even
         // the final N through obsolete handles, or overlap a pending native
         // write with rediscovery. lamp_loop disconnects and retries this lamp.
@@ -1487,7 +1500,8 @@ mod mac {
         with_current_services(
             p.id(),
             adapter.events().await?,
-            || wait(async { Ok(p.discover_services().await?) }, keep),
+            keep,
+            || async { Ok(p.discover_services().await?) },
             drive_discovered(p, keep, publish, firmware),
         )
         .await
@@ -1788,6 +1802,7 @@ mod mac {
                     let result = with_current_services(
                         id.clone(),
                         events,
+                        &|| true,
                         || async {
                             calls.set(calls.get() + 1);
                             Ok(())
@@ -1801,6 +1816,36 @@ mod mac {
                     assert_eq!(calls.get(), attempts);
                     assert_eq!(result.is_ok(), usable);
                     assert_eq!(used.get(), usable);
+                }
+            });
+        }
+
+        #[test]
+        fn invalidated_discovery_can_fail_before_rediscovery() {
+            use futures_util::stream;
+            test_runtime().block_on(async {
+                let id = PeripheralId::from(Uuid::from_u128(1));
+                for (peer, attempts, usable) in [
+                    (id.clone(), 2, true),
+                    (PeripheralId::from(Uuid::from_u128(2)), 1, false),
+                ] {
+                    let calls = Cell::new(0);
+                    let events = stream::iter([CentralEvent::DeviceServicesModified(peer)])
+                        .chain(stream::pending());
+                    let result = with_current_services(
+                        id.clone(),
+                        events,
+                        &|| true,
+                        || async {
+                            calls.set(calls.get() + 1);
+                            anyhow::ensure!(calls.get() > 1, "invalidated descriptor");
+                            Ok(())
+                        },
+                        async { Ok(()) },
+                    )
+                    .await;
+                    assert_eq!(calls.get(), attempts);
+                    assert_eq!(result.is_ok(), usable);
                 }
             });
         }
@@ -1821,7 +1866,13 @@ mod mac {
                 };
                 let result = timeout(
                     Duration::from_secs(1),
-                    with_current_services(id.clone(), events, || async { Ok(()) }, session),
+                    with_current_services(
+                        id.clone(),
+                        events,
+                        &|| true,
+                        || async { Ok(()) },
+                        session,
+                    ),
                 )
                 .await
                 .expect("must cancel the write before the pairing timeout");

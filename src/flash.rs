@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
-use espflash::connection::{Connection, ResetAfterOperation, ResetBeforeOperation};
+use espflash::connection::{Connection, Port, ResetAfterOperation, ResetBeforeOperation};
 use espflash::flasher::{FlashSize, Flasher};
 use espflash::image_format::Segment;
 use espflash::target::{Chip, ProgressCallbacks};
@@ -191,21 +191,38 @@ pub fn run(args: FlashArgs) -> Result<()> {
 /// Compare both legacy X.Y.Z and date-based YYYY.MM.DD[.revision] numerically.
 fn firmware_number(version: &str) -> Option<[u32; 4]> {
     let mut parts = version.split('.');
-    let mut numbers = [0; 4];
-    for (i, number) in numbers.iter_mut().enumerate() {
-        let Some(part) = parts.next() else {
-            return (i == 3).then_some(numbers);
-        };
-        if !part.bytes().all(|b| b.is_ascii_digit()) {
+    let (a, b, c) = (parts.next()?, parts.next()?, parts.next()?);
+    let rev = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
+    if !version.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return None;
+    }
+    let values = [
+        a.parse::<u32>().ok()?,
+        b.parse().ok()?,
+        c.parse().ok()?,
+        rev.unwrap_or("0").parse().ok()?,
+    ];
+    // A truncated year must not look like a legacy release. All pre-date
+    // releases used 1.x.y. Date fields are fixed width, including leading zeros.
+    if a.len() >= 3 {
+        if a.len() != 4 || b.len() != 2 || c.len() != 2 || values[0] < 1000 {
             return None;
         }
-        *number = part.parse().ok()?;
+        chrono::NaiveDate::from_ymd_opt(values[0] as i32, values[1], values[2])?;
+    } else if rev.is_some() {
+        return None;
     }
-    parts.next().is_none().then_some(numbers)
+    Some(values)
 }
 
 pub enum FlashMode {
     Update,
+    /// The lamp whose identity and version were shown in the tray.
+    #[cfg(any(target_os = "macos", target_os = "windows", test))]
+    UpdateLamp(String, LampInfo),
     /// The GUI's "Flash new board" applies only to the same unrecognized port.
     #[cfg(any(target_os = "macos", target_os = "windows", test))]
     NewBoard(String),
@@ -225,7 +242,7 @@ impl FlashMode {
             return Ok(None);
         }
         let info = reply.checked()?;
-        if matches!(self, Self::Update) && info.as_ref().is_some_and(|lamp| lamp.version.is_none())
+        if !matches!(self, Self::Force) && info.as_ref().is_some_and(|lamp| lamp.version.is_none())
         {
             // A dropped version line looks exactly like pre-1.2 firmware.
             anyhow::ensure!(
@@ -240,6 +257,11 @@ impl FlashMode {
     fn should_write(&self, info: Option<&LampInfo>, target: &str) -> Result<bool> {
         match self {
             Self::Force => return Ok(true),
+            #[cfg(any(target_os = "macos", target_os = "windows", test))]
+            Self::UpdateLamp(_, expected) => anyhow::ensure!(
+                info == Some(expected),
+                "The USB lamp or its firmware changed. Check the lamp again."
+            ),
             #[cfg(any(target_os = "macos", target_os = "windows", test))]
             Self::NewBoard(_) => {
                 anyhow::ensure!(
@@ -293,7 +315,7 @@ pub fn update(
         None => usb_lamp_port()?,
     };
     #[cfg(any(target_os = "macos", target_os = "windows", test))]
-    if let FlashMode::NewBoard(expected) = &mode {
+    if let FlashMode::NewBoard(expected) | FlashMode::UpdateLamp(expected, _) = &mode {
         anyhow::ensure!(
             expected == &path,
             "USB device changed. Check the board again."
@@ -303,16 +325,19 @@ pub fn update(
     // plain INFO first, so a Bluetooth lamp never disconnects for a check.
     let cfg = config::read_config();
     let cable_held = cfg.led_enabled && cfg.led_transport == config::LedTransport::Usb;
-    if !cable_held && matches!(mode, FlashMode::Update) {
+    let serial = if !cable_held && matches!(mode, FlashMode::Update) {
         let mut serial = open_lamp(&path)?;
-        let info = lamp_info(serial.as_mut())?.checked()?;
+        let info = lamp_info(&mut serial)?.checked()?;
         if !mode.should_write(info.as_ref(), &images.version)? {
             return Ok(Outcome::UpToDate(images.version));
         }
-    }
+        Some(serial)
+    } else {
+        None
+    };
     // Mirroring may hold the cable; pause it until the lamp is back.
     let resume = pause_mirroring()?;
-    let result = flash_lamp(&path, &images, mode, confirm, report);
+    let result = flash_lamp(&path, serial, &images, mode, confirm, report);
     if resume {
         config::update_config(|cfg| {
             cfg.led_enabled = true;
@@ -325,14 +350,18 @@ pub fn update(
 
 fn flash_lamp(
     path: &str,
+    serial: Option<Port>,
     images: &Images,
     mode: FlashMode,
     confirm: &mut dyn FnMut(&str, &str) -> Result<bool>,
     report: &mut dyn FnMut(usize, usize),
 ) -> Result<Outcome> {
-    let mut serial = open_lamp(path)?;
+    let mut serial = match serial {
+        Some(serial) => serial,
+        None => open_lamp(path)?,
+    };
     // Recheck after pausing mirroring. The tray's probe may be stale.
-    let info = mode.before_write(|| lamp_info(serial.as_mut()))?;
+    let info = mode.before_write(|| lamp_info(&mut serial))?;
     if !mode.should_write(info.as_ref(), &images.version)? {
         return Ok(Outcome::UpToDate(images.version.clone()));
     }
@@ -343,20 +372,27 @@ fn flash_lamp(
     if !confirm(current_label, &images.version)? {
         return Ok(Outcome::Cancelled);
     }
-    drop(serial);
-    write(path, images, report)?;
+    // A replacement board can take the same path during confirmation.
+    // Hand the open port to espflash so the write stays on the checked device.
+    write(serial, path, images, report)?;
     // The lamp re-enumerates after the reset; then it must report the new version.
     let deadline = Instant::now() + Duration::from_secs(20);
     let flashed = loop {
         match open_lamp(path).and_then(|mut serial| {
-            lamp_info(serial.as_mut())?
+            lamp_info(&mut serial)?
                 .checked()?
                 .context("No BroGlow INFO reply")
         }) {
             Ok(lamp) => {
+                if let Some(expected) = &info {
+                    anyhow::ensure!(
+                        lamp.identity == expected.identity,
+                        "A different lamp answered after flashing"
+                    );
+                }
                 break lamp
                     .version
-                    .context("Flashed, but the lamp reports no firmware version")?
+                    .context("Flashed, but the lamp reports no firmware version")?;
             }
             Err(e) if Instant::now() >= deadline => {
                 return Err(e.context("The flashed lamp did not answer INFO within 20 seconds"))
@@ -405,16 +441,16 @@ fn pause_mirroring() -> Result<bool> {
 }
 
 /// A paused worker releases the port within its next poll; keep trying briefly.
-fn open_lamp(path: &str) -> Result<Box<dyn SerialPort>> {
+fn open_lamp(path: &str) -> Result<Port> {
     open_lamp_within(path, Duration::from_secs(8))
 }
 
-fn open_lamp_within(path: &str, retry: Duration) -> Result<Box<dyn SerialPort>> {
+fn open_lamp_within(path: &str, retry: Duration) -> Result<Port> {
     let deadline = Instant::now() + retry;
     loop {
         match serialport::new(path, 115_200)
             .timeout(Duration::from_millis(100))
-            .open()
+            .open_native()
         {
             Ok(mut serial) => {
                 serial.write_data_terminal_ready(true)?;
@@ -444,7 +480,7 @@ pub struct LampInfo {
 /// does this in the background so Lamp details can name the lamp and its version.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub fn probe(path: &str) -> Result<Option<LampInfo>> {
-    lamp_info(open_lamp_within(path, Duration::ZERO)?.as_mut())?.checked()
+    lamp_info(&mut open_lamp_within(path, Duration::ZERO)?)?.checked()
 }
 
 enum InfoReply {
@@ -575,8 +611,13 @@ impl ProgressCallbacks for Progress<'_> {
 }
 
 /// Enter download mode, check the chip and flash size, write and verify every
-/// image, then reset into the new firmware. The port must be free.
-pub fn write(path: &str, images: &Images, report: &mut dyn FnMut(usize, usize)) -> Result<()> {
+/// image, then reset into the new firmware using the same port that answered INFO.
+fn write(
+    serial: Port,
+    path: &str,
+    images: &Images,
+    report: &mut dyn FnMut(usize, usize),
+) -> Result<()> {
     let info = serialport::available_ports()?
         .into_iter()
         .find(|p| p.port_name == path)
@@ -591,10 +632,6 @@ pub fn write(path: &str, images: &Images, report: &mut dyn FnMut(usize, usize)) 
             manufacturer: None,
             product: None,
         });
-    let serial = serialport::new(path, 115_200)
-        .flow_control(serialport::FlowControl::None)
-        .open_native()
-        .with_context(|| format!("Opening {path} for flashing"))?;
     let connection = Connection::new(
         serial,
         info,
@@ -690,10 +727,29 @@ mod tests {
             "1.2.3.",
             "1.2.3.4.5",
             "1.2.4294967296",
+            "2026.12.0",
+            "2026.1.23",
+            "202.12.30",
+            "2026.02.29",
+            "2026.13.01",
+            "2026.04.31",
         ] {
             assert!(update(Some(invalid), "2026.12.22").is_err());
             assert!(update(Some("1.2.0"), invalid).is_err());
         }
+    }
+
+    #[test]
+    fn update_rejects_another_lamp_or_changed_version_on_the_same_port() {
+        let original = lamp(Some("2026.10.27"));
+        let mode = FlashMode::UpdateLamp("test".into(), original.clone());
+        let check = |reply: &LampInfo| mode.should_write(Some(reply), "2026.12.23");
+        assert!(check(&original).unwrap());
+        assert!(check(&lamp(None)).is_err());
+        assert!(check(&lamp(Some("2026.12.22"))).is_err());
+        let mut replacement = original;
+        replacement.identity = "112233445566".into();
+        assert!(check(&replacement).is_err());
     }
 
     #[test]

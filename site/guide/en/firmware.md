@@ -64,6 +64,7 @@ The firmware picks the first matching mode in this order:
    including a brightness reduction received at fade entry. Lowering brightness
    dims the fading color immediately. Raising it takes effect on the next fresh
    status, so reconnecting cannot brighten an old color.
+   Preview and Identify leave the underlying status fade on its original clock.
    Off status, preview and connection flash do not start a fade. Timing follows the
    original disconnect or expiry, so a delayed loop cannot replay a completed fade.
 5. Fresh status, including serial commands and `N`.
@@ -149,7 +150,7 @@ sends `INFO` before `PAIR`. Example reply (identity varies by board):
 
 ```text
 broglow_pair identity=001122334455 service=7d2ea28a-f7bd-485a-bd9d-92ad6ecfe93e
-version=2026.12.23
+version=2026.12.23.1
 ```
 
 The `version` line is the firmware's own version from

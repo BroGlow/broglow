@@ -132,6 +132,7 @@ pub enum PopoverMsg {
     UpdateFirmware {
         #[serde(default)]
         force: bool,
+        probe_id: Option<u64>,
     },
     /// Stop remembering/reconnecting to one lamp; retain Bluetooth bonds.
     ForgetLamp {
@@ -352,6 +353,7 @@ struct LampPayload {
 
 #[derive(Serialize)]
 struct UsbLampPayload {
+    probe_id: u64,
     /// The remembered Bluetooth lamp this board was paired as, if any.
     id: Option<String>,
     version: Option<String>,
@@ -361,16 +363,32 @@ struct UsbLampPayload {
 
 /// The tray's view of the lamp on USB, refreshed by a background INFO probe.
 pub(crate) struct UsbLamp {
+    pub(crate) probe_id: u64,
     pub(crate) port: String,
     pub(crate) info: anyhow::Result<Option<crate::flash::LampInfo>>,
     pub(crate) at: Instant,
 }
 
 impl UsbLamp {
+    pub(crate) fn flash_mode(&self, probe_id: u64, force: bool) -> Option<crate::flash::FlashMode> {
+        if self.probe_id != probe_id {
+            return None;
+        }
+        match (self.info.as_ref().ok()?, force) {
+            (Some(info), false) => Some(crate::flash::FlashMode::UpdateLamp(
+                self.port.clone(),
+                info.clone(),
+            )),
+            (None, true) => Some(crate::flash::FlashMode::NewBoard(self.port.clone())),
+            _ => None,
+        }
+    }
+
     fn payload(&self, cfg: &config::Config) -> UsbLampPayload {
         let reply = self.info.as_ref().ok();
         let info = reply.and_then(Option::as_ref);
         UsbLampPayload {
+            probe_id: self.probe_id,
             id: info.and_then(|lamp| cfg.usb_lamps.get(&lamp.identity).cloned()),
             version: info.and_then(|lamp| lamp.version.clone()),
             broglow: reply.map(Option::is_some),
@@ -1308,6 +1326,7 @@ mod tests {
         cfg.usb_lamps.insert("001122334455".into(), "desk".into());
         let payload = |info| {
             let lamp = super::UsbLamp {
+                probe_id: 7,
                 port: "test".into(),
                 info,
                 at: std::time::Instant::now(),
@@ -1322,20 +1341,60 @@ mod tests {
         })));
         assert_eq!(
             legacy,
-            serde_json::json!({"broglow": true, "version": null, "id": "desk"})
+            serde_json::json!({"broglow": true, "version": null, "id": "desk", "probe_id": 7})
         );
+    }
+
+    #[test]
+    fn tray_flash_requires_the_same_probe_action_and_lamp() {
+        let expected = crate::flash::LampInfo {
+            identity: "001122334455".into(),
+            version: Some("2026.10.27".into()),
+        };
+        let mut board = super::UsbLamp {
+            probe_id: 7,
+            port: "test".into(),
+            info: Ok(Some(expected.clone())),
+            at: std::time::Instant::now(),
+        };
+        assert!(board.flash_mode(6, false).is_none());
+        assert!(board.flash_mode(7, true).is_none());
+        assert!(matches!(board.flash_mode(7, false),
+            Some(crate::flash::FlashMode::UpdateLamp(port, lamp)) if port == "test" && lamp == expected));
+        board.info = Ok(None);
+        assert!(board.flash_mode(7, false).is_none());
+        assert!(board.flash_mode(6, true).is_none());
+        assert!(matches!(
+            board.flash_mode(7, true),
+            Some(crate::flash::FlashMode::NewBoard(_))
+        ));
+        board.info = Err(anyhow::anyhow!("device disconnected"));
+        assert!(board.flash_mode(7, true).is_none());
+        assert!(board.flash_mode(7, false).is_none());
     }
 
     #[test]
     fn update_firmware_ipc_defaults_to_a_plain_update() {
         let msg: PopoverMsg =
             serde_json::from_value(serde_json::json!({ "cmd": "update_firmware" })).unwrap();
-        assert!(matches!(msg, PopoverMsg::UpdateFirmware { force: false }));
+        assert!(matches!(
+            msg,
+            PopoverMsg::UpdateFirmware {
+                force: false,
+                probe_id: None
+            }
+        ));
         let msg: PopoverMsg = serde_json::from_value(serde_json::json!({
-            "cmd": "update_firmware", "force": true
+            "cmd": "update_firmware", "force": true, "probe_id": 42
         }))
         .unwrap();
-        assert!(matches!(msg, PopoverMsg::UpdateFirmware { force: true }));
+        assert!(matches!(
+            msg,
+            PopoverMsg::UpdateFirmware {
+                force: true,
+                probe_id: Some(42)
+            }
+        ));
     }
 
     #[test]

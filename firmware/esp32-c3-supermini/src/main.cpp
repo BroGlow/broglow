@@ -569,7 +569,12 @@ void applyPendingBrightness() {
       setting.generation == bleGeneration.load()) {
     brightness = setting.percent;
     // A reconnect sends brightness before status. Never relight a stale color.
-    if (fadeDuration) fadeCeiling = std::min(fadeCeiling, brightness);
+    const bool watchdogDue =
+        hasStatus && statusFromBle &&
+        millis() - lastStatus >= STATUS_TIMEOUT_MS - BLE_STATUS_FADE_MS;
+    fadeCeiling = fadeDuration || watchdogDue
+                      ? std::min(fadeCeiling, brightness)
+                      : brightness;
   }
   if (xQueueReceive(blePreviews, &setting, 0) == pdTRUE &&
       setting.generation == bleGeneration.load() && bleLinkConnected.load()) {
@@ -588,6 +593,7 @@ void showStatus(char state) {
 
 void applyStatus(char state, uint32_t received, bool fromBle = false) {
   fadeDuration = 0;
+  fadeCeiling = brightness;
   statusFromBle = fromBle;
   if (!hasStatus || state != appliedStatus) statusPatternStarted = received;
   showStatus(state);
@@ -629,11 +635,26 @@ void renderIndication() {
   const uint32_t now = millis();
   const uint32_t statusAge = now - lastStatus;
   if (hasStatus && statusFromBle && lit && !fadeDuration &&
-      indication == Indication::Status &&
       statusAge >= STATUS_TIMEOUT_MS - BLE_STATUS_FADE_MS &&
-      statusAge < STATUS_TIMEOUT_MS)
-    startStatusFade(BLE_STATUS_FADE_MS,
-                    lastStatus + STATUS_TIMEOUT_MS - BLE_STATUS_FADE_MS);
+      statusAge < STATUS_TIMEOUT_MS) {
+    const uint32_t started =
+        lastStatus + STATUS_TIMEOUT_MS - BLE_STATUS_FADE_MS;
+    if (indication == Indication::Status) {
+      startStatusFade(BLE_STATUS_FADE_MS, started);
+    } else if (indication == Indication::Preview ||
+               indication == Indication::Identify) {
+      // Fade the underlying status on its original clock. The preview's
+      // colors and brightness must never become the starting PWM values.
+      fadeStarted = started;
+      fadeDuration = BLE_STATUS_FADE_MS;
+      fadeBrightness = fadeCeiling;
+      const uint8_t level = (255 * fadeCeiling + 50) / 100;
+      fadeDuties[0] = appliedStatus == 'R' ? level : 0;
+      fadeDuties[1] = appliedStatus == 'Y' ? level : 0;
+      fadeDuties[2] = appliedStatus == 'G' ? level : 0;
+      fadeDuties[3] = 0;
+    }
+  }
   if (hasStatus && statusAge >= STATUS_TIMEOUT_MS) {
     if (!statusFromBle && indication == Indication::Status && lit)
       startStatusFade(STATUS_FADE_MS, lastStatus + STATUS_TIMEOUT_MS);

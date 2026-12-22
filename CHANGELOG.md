@@ -2,10 +2,10 @@
 
 ## Unreleased
 
-- BroGlow and lamp firmware `2026.12.23` can reconnect faster over Bluetooth once the paired Mac has confirmed the lamp's services. BroGlow also refreshes services when macOS reports a change.
-- A fading status stays dim when brightness increases during reconnection and clears within ten seconds of the last status.
+- BroGlow and lamp firmware `2026.12.23.1` can reconnect faster over Bluetooth once the paired Mac has confirmed the lamp's services. BroGlow also refreshes services when macOS reports a change.
+- A fading Bluetooth status stays dim when brightness increases during reconnection or a preview. It clears within ten seconds of the last status.
 - Lamp updates skip matching versions and protect newer firmware from accidental downgrades. An intentional downgrade requires `broglow flash --force`.
-- A USB refresh can no longer turn an **Update** click into **Flash new board**. The app offers this separate action only for a silent board. Damaged replies stop ordinary updates. The CLI still supports explicit recovery with `--force`.
+- A USB refresh can no longer turn an **Update** click into **Flash new board**. The app offers this separate action only for a silent board. Ordinary updates stop on malformed replies or a changed lamp. The CLI still supports explicit recovery with `--force`.
 
 ## 1.6.1
 

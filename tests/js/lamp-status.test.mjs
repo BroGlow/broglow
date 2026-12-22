@@ -1522,6 +1522,32 @@ test('a USB probe cannot turn an update press into permission to flash a new boa
   assert.deepEqual(commands('update_firmware'), [{ cmd: 'update_firmware', force: true }]);
 });
 
+test('a firmware click belongs to the USB probe shown when the press began', () => {
+  for (const broglow of [true, false]) {
+    const { element, listeners, update, click, commands } = lampPage();
+    const id = broglow ? 'lampflash' : 'lampflashnew';
+    const show = probe_id => update(lamp({
+      firmware: { available: '2026.12.23' }, usb_present: true,
+      usb_lamp: { version: broglow ? '2026.12.22' : null, broglow, probe_id },
+    }));
+    show(5);
+    listeners.pointerdown({ target: element(id), pointerId: 7, button: 0 });
+    show(6);
+    listeners.pointerup({ pointerId: 7 });
+    click(id);
+    assert.deepEqual(commands('update_firmware'), []);
+    listeners.keydown({ target: element(id), key: ' ' });
+    show(7);
+    click(id);
+    assert.deepEqual(commands('update_firmware'), []);
+    listeners.keydown({ target: element(id), key: ' ' });
+    click(id);
+    assert.deepEqual(commands('update_firmware'), [
+      { cmd: 'update_firmware', probe_id: 7, ...(broglow ? {} : { force: true }) },
+    ]);
+  }
+});
+
 test('firmware updates require an older USB version, even on a stale click', () => {
   const { element, update, click, commands } = lampPage();
   const show = (version, available = '2026.10.27', broglow = true) => update(lamp({
@@ -1531,6 +1557,9 @@ test('firmware updates require an older USB version, even on a stale click', () 
     ['2026.12.22', '2026.10.27'], ['2026.12.22.10', '2026.12.22.2'],
     ['2026.12.22.1', '2026.12.22'], ['2026.12.22.0', '2026.12.22'],
     ['1.10.0', '1.9.9'], ['preview', '2026.12.22'], ['1.0.0', 'preview'],
+    ['2026.12.0', '2026.12.23'], ['2026.1.23', '2026.12.23'],
+    ['202.12.30', '2026.12.23'], ['2026.02.29', '2026.12.23'],
+    ['2026.13.01', '2027.01.01'], ['2026.04.31', '2026.12.23'],
   ]) {
     show(current, bundled);
     assert.equal(element('lampflash').hidden, true, current);

@@ -1274,6 +1274,18 @@ void fadeBrightnessChecks() {
   expectLamp(0, 0, 0, 0);
   statusAt(15503, "G");
   expectLamp(0, 0, 255, BUILTIN_LED_BRIGHTNESS);
+
+  // Preview and Identify can cover the instant the watchdog starts fading.
+  for (uint8_t mode : {1, 2}) {
+    const uint32_t sent = 20000 * mode;
+    brightnessAt(sent, 25);
+    statusAt(sent, "R");
+    at(sent + 4499);
+    previewAt(sent + 4500, 0, mode);
+    brightnessAt(sent + 5200, 100);
+    checkAt(sent + 6500, 44, 0, 0, 0);
+    checkAt(sent + 10000, 0, 0, 0, 0);
+  }
 }
 
 void nameChecks() {

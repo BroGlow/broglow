@@ -238,6 +238,9 @@ Bluetooth. Connect one lamp with a USB data cable to install firmware.
 - **Update to …** appears for older firmware, including early BroGlow versions
   that report only a lamp ID. BroGlow checks an ID-only reply twice before writing.
   A lamp running the same or a newer version is left alone.
+- If the USB check changes while you press the button, check the lamp again
+  and click once more. BroGlow verifies the selected lamp's ID and version
+  before writing.
 - If USB lamp control is using the cable, **Check and update** pauses control to
   read the version before deciding whether to write.
 - If the USB check fails or the reply is incomplete, close serial monitors and

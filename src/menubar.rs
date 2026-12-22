@@ -755,22 +755,24 @@ fn start_firmware_update(
     popover: &mut Popover,
     proxy: &tao::event_loop::EventLoopProxy<UserEvent>,
     force: bool,
+    probe_id: Option<u64>,
 ) {
     if popover.setup_busy || popover.flash_busy {
         return;
     }
-    let mode = if force {
-        let Some(board) = popover
-            .usb_lamp
-            .as_ref()
-            .filter(|lamp| matches!(lamp.info, Ok(None)))
-        else {
-            popover.firmware_result(Err("USB device changed. Check the board again.".into()));
-            return;
-        };
-        crate::flash::FlashMode::NewBoard(board.port.clone())
-    } else {
-        crate::flash::FlashMode::Update
+    let mode = match (&popover.usb_lamp, probe_id) {
+        (Some(board), Some(id)) => board.flash_mode(id, force),
+        (None, None) if !force => {
+            // Only USB mirroring can offer Check and update without a probe.
+            let cfg = config::read_config();
+            (cfg.led_enabled && cfg.led_transport == config::LedTransport::Usb)
+                .then_some(crate::flash::FlashMode::Update)
+        }
+        _ => None,
+    };
+    let Some(mode) = mode else {
+        popover.firmware_result(Err("USB device changed. Check the board again.".into()));
+        return;
     };
     popover.firmware_started();
     let proxy = proxy.clone();
@@ -1038,6 +1040,8 @@ pub fn run(_show_on_launch: bool) -> anyhow::Result<()> {
     let mut usb_auto_pair = crate::ble::UsbAutoPair::default();
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     let mut usb_probe_in_flight = false;
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    let mut usb_probe_id = 0;
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -1225,7 +1229,9 @@ pub fn run(_show_on_launch: bool) -> anyhow::Result<()> {
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             Event::UserEvent(UserEvent::UsbLampProbed(port, info)) => {
                 usb_probe_in_flight = false;
+                usb_probe_id += 1;
                 popover.set_usb_lamp(Some(crate::popover::UsbLamp {
+                    probe_id: usb_probe_id,
                     port,
                     info,
                     at: std::time::Instant::now(),
@@ -1236,8 +1242,8 @@ pub fn run(_show_on_launch: bool) -> anyhow::Result<()> {
                 PopoverMsg::AddLamp => {
                     start_lamp_setup(&mut popover, &setup_proxy, crate::ble::SetupMode::Manual);
                 }
-                PopoverMsg::UpdateFirmware { force } => {
-                    start_firmware_update(&mut popover, &setup_proxy, force);
+                PopoverMsg::UpdateFirmware { force, probe_id } => {
+                    start_firmware_update(&mut popover, &setup_proxy, force, probe_id);
                 }
                 PopoverMsg::SetLed { .. }
                 | PopoverMsg::ForgetLamp { .. }
