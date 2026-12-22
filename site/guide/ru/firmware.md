@@ -166,7 +166,7 @@ USB-соединения для данных.
 
 ```text
 broglow_pair identity=001122334455 service=7d2ea28a-f7bd-485a-bd9d-92ad6ecfe93e
-version=2026.12.23.1
+version=2026.12.23
 ```
 
 Строка `version` — собственная версия прошивки из

@@ -845,7 +845,7 @@ mod tests {
             let prior = lamp_info(&mut port)?.checked()?;
             let info = FlashMode::Update.before_write(prior, || lamp_info(&mut port))?;
             assert_eq!(port.replies.len(), 0);
-            FlashMode::Update.should_write(info.as_ref(), "2026.12.23.1")
+            FlashMode::Update.should_write(info.as_ref(), "2026.12.23")
         };
         assert!(check(&old).unwrap());
         assert!(check(&old.replace("001122334455", "112233445566")).is_err());

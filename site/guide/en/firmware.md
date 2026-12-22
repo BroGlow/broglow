@@ -150,7 +150,7 @@ sends `INFO` before `PAIR`. Example reply (identity varies by board):
 
 ```text
 broglow_pair identity=001122334455 service=7d2ea28a-f7bd-485a-bd9d-92ad6ecfe93e
-version=2026.12.23.1
+version=2026.12.23
 ```
 
 The `version` line is the firmware's own version from
