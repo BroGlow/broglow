@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.6.2
 
 - BroGlow and lamp firmware `2026.12.23` can reconnect faster over Bluetooth once the paired Mac has confirmed the lamp's services. BroGlow also refreshes services when macOS reports a change.
 - A fading Bluetooth status stays dim when brightness increases during reconnection or a preview. It clears within ten seconds of the last status.
